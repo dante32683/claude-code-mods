@@ -54,10 +54,63 @@ class Stdin(unittest.TestCase):
             self.skipTest("Windows Git Bash only")
         bash = os.path.join(os.path.dirname(cygpath), "bash.exe")
         # stdin is a pipe nobody writes to or closes, like claude.exe's. After the
-        # guards, stdin is /dev/null, and pipes inside the command still work.
-        script = 'source "$1"; readlink /proc/$$/fd/0; printf "a\\nb\\n" | grep -c b'
+        # guards, stdin is the empty hooks/empty-stdin, so a reader ends at once,
+        # and pipes inside the command still work.
+        script = 'source "$1"; readlink /proc/$$/fd/0; timeout 8 cat | wc -c; printf "a\\nb\\n" | grep -c b'
         p = subprocess.run([bash, "-c", script, "x", GUARDS], stdin=subprocess.PIPE, capture_output=True, text=True, timeout=20)
-        self.assertEqual(p.stdout.split(), ["/dev/null", "1"])
+        lines = p.stdout.split()
+        self.assertTrue(lines[0].endswith("/hooks/empty-stdin"), lines[0])
+        self.assertEqual(lines[1:], ["0", "1"])
+
+    def test_sourcing_runs_no_program(self):
+        cygpath = shutil.which("cygpath")
+        if os.name != "nt" or cygpath is None:
+            self.skipTest("Windows Git Bash only")
+        bash = os.path.join(os.path.dirname(cygpath), "bash.exe")
+        # guards.sh runs before every command, and on Git Bash each fork costs
+        # ~45 ms. With PATH empty, any program it ran would fail and print.
+        script = 'PATH=; source "$1"; echo "${PATH%%:*}"'
+        p = subprocess.run([bash, "-c", script, "x", GUARDS], stdin=subprocess.PIPE, capture_output=True, text=True, timeout=20)
+        self.assertEqual(p.stderr, "")
+        self.assertTrue(p.stdout.strip().endswith("/bin"), p.stdout)
+        self.assertNotIn(":", p.stdout.strip())
+
+    def test_tool_functions_run_their_scripts(self):
+        cygpath = shutil.which("cygpath")
+        if os.name != "nt" or cygpath is None:
+            self.skipTest("Windows Git Bash only")
+        bash = os.path.join(os.path.dirname(cygpath), "bash.exe")
+        script = 'source "$1"; for t in edits ff publish rx outside screen-color; do $t --help >/dev/null 2>&1 || echo "$t failed"; done'
+        p = subprocess.run([bash, "-c", script, "x", GUARDS], stdin=subprocess.PIPE, capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.stdout, "")
+
+    def test_rg_with_no_path_searches_the_folder_but_keeps_piped_input(self):
+        cygpath = shutil.which("cygpath")
+        if os.name != "nt" or cygpath is None or shutil.which("rg") is None:
+            self.skipTest("Windows Git Bash with ripgrep only")
+        bash = os.path.join(os.path.dirname(cygpath), "bash.exe")
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        with open(os.path.join(folder, "a.kt"), "w") as f:
+            f.write("class A\n")
+        # Seen 2026-11-10: on the tool's closed stdin pipe, `rg -g '*.kt' class` searched
+        # that empty pipe instead of the folder and found nothing.
+        script = (
+            'source "$1"; cd "$2"; rg -l -g "*.kt" class; echo "--"; '
+            'printf "x class\\n" | rg -c class; rg -c class <<< "y class"'
+        )
+        p = subprocess.run([bash, "-c", script, "x", GUARDS, folder], stdin=subprocess.PIPE, capture_output=True, text=True, timeout=20)
+        self.assertEqual(p.stdout.split(), ["a.kt", "--", "1", "1"])
+
+    def test_python_isolated_mode_ends_on_no_input(self):
+        cygpath = shutil.which("cygpath")
+        if os.name != "nt" or cygpath is None:
+            self.skipTest("Windows Git Bash only")
+        bash = os.path.join(os.path.dirname(cygpath), "bash.exe")
+        # On /dev/null, `python -I -` starts the REPL and spins forever.
+        script = 'source "$1"; timeout 8 python -I - >/dev/null 2>&1; echo $?'
+        p = subprocess.run([bash, "-c", script, "x", GUARDS], stdin=subprocess.PIPE, capture_output=True, text=True, timeout=20)
+        self.assertEqual(p.stdout.strip(), "0")
 
 
 class WinSwitchTools(unittest.TestCase):
@@ -79,6 +132,40 @@ class WinSwitchTools(unittest.TestCase):
                              capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(out.stdout), ["/change", "standby-timeout-dc", "0", "/output", os.path.normpath(self.dir)])
 
+    def test_one_letter_switches_stay_though_drive_mounts_exist(self):
+        # /c and /e exist in Git Bash (the C: and E: mounts), but icacls /c and
+        # robocopy /e are switches.
+        unix = subprocess.run(["cygpath", "-u", self.dir], capture_output=True, text=True, check=True).stdout.strip()
+        script = f'source "$1"; shift; PATH="{unix}:$PATH"; powercfg "$@"'
+        out = subprocess.run([self.bash, "-c", script, "x", GUARDS, "/grant", "u:F", "/t", "/c", "/e"],
+                             capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(out.stdout), ["/grant", "u:F", "/t", "/c", "/e"])
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PwshStdin(unittest.TestCase):
+    """`pwsh -Command -` skipped a multi-line block with no blank line after it."""
+
+    def setUp(self):
+        cygpath = shutil.which("cygpath")
+        if os.name != "nt" or cygpath is None or shutil.which("pwsh") is None:
+            self.skipTest("Windows Git Bash with pwsh only")
+        self.bash = os.path.join(os.path.dirname(cygpath), "bash.exe")
+
+    def run_ps(self, script, *args):
+        # guards.sh swaps stdin for a closed pipe, so the script is piped in after it.
+        cmd = 'source "$1"; s=$2; shift 2; printf "%s" "$s" | pwsh -NoProfile "$@"'
+        return subprocess.run([self.bash, "-c", cmd, "x", GUARDS, script, *args],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_a_block_with_no_blank_line_after_it_runs(self):
+        out = self.run_ps('foreach ($i in 1,2) {\n  Write-Output "loop $i"\n}\nWrite-Output after\n', "-Command", "-")
+        self.assertEqual(out.stdout.split(), ["loop", "1", "loop", "2", "after"])
+        self.assertEqual(out.returncode, 0)
+
+    def test_exit_status_matches_command_mode(self):
+        self.assertEqual(self.run_ps("Write-Output x\nGet-Item C:\\nope-xyz\n", "-c", "-").returncode, 1)
+        self.assertEqual(self.run_ps("exit 3\n", "-Command", "-").returncode, 3)

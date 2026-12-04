@@ -1,25 +1,34 @@
-// compact-plus: better compaction. The handoff-style summary instructions are
+// compact-plus saves searchable history and uses handoff-style summary instructions
 // modeled on OpenAI's Codex CLI.
 //
 // session.compact   writes the conversation about to be summarized to a searchable
-//                   history file, adds handoff instructions for the summarizer, and
-//                   picks the user's messages to keep word for word.
+//                   history file, adds Codex-style handoff instructions for the
+//                   summarizer, and picks the user's messages to keep word for word.
 // session.append    appends those messages and a pointer to the history file to the
 //                   summary row as the engine stores it (the engine's own summary
 //                   message can't be edited from session.compact).
 // prompt.context    checks instruction files against disk when the engine re-reads
 //                   them (after a compaction), so a stale CLAUDE.md or AGENTS.md copy
 //                   is swapped for the file as it is now; logged when it happens.
-// turn.complete     compacts between turns, while the person reads, once the context
-//                   is near the auto-compact threshold. In a headless host (the
-//                   desktop app, the SDK, -p) that is a queued /compact.
+//
+// It never starts a compaction itself; the engine's own auto-compact and /compact do.
+//
+// The summary carries the user's own messages within a budget of
+// `verbatimUserTokens` (default 8,000 tokens, estimated at four characters per
+// token), carried across compactions; one message is capped at 8,000
+// characters with its middle cut. The saved Markdown history keeps ordinary
+// message text whole but caps tool inputs at 2,000 characters and results at
+// 12,000 (lib.js); the session JSONL transcript has everything. The budget is
+// an option under `pluginConfigs`.
 //
 // Everything fails open: on an error the engine's own behaviour runs unchanged.
 
 import * as lib from './lib.js'
 
 // Per-session state; a module reload starts it over.
-const state = { pending: null, turnEndArmed: true, threshold: null, pruned: false }
+// `precomputed`: a background precompute of the main conversation's summary finished with our
+// instructions, and no compaction has used it yet (see the session.compact hook).
+const state = { pending: null, pruned: false, precomputed: false }
 const KEEP_DAYS = 30
 
 async function historyDir($) {
@@ -79,54 +88,10 @@ async function prepare($, e, verbatimTokens) {
   return { dir, file, verbatim }
 }
 
-// The auto-compact threshold changes only with the model or settings, so the
-// breakdown that reports it is asked for at most every ten minutes.
-async function autoCompactThreshold($) {
-  const now = await $.clock.now()
-  if (state.threshold && now - state.threshold.at < 600000) return state.threshold.value
-  const usage = await $.session.usage({ breakdown: 'summary' })
-  const b = usage.context.breakdown
-  const value = b && b.isAutoCompactEnabled && b.autoCompactThreshold ? b.autoCompactThreshold : 0
-  state.threshold = { value, at: now }
-  return value
-}
-
-async function isNearThreshold($, turnEndPercent) {
-  const { context } = await $.session.usage()
-  const threshold = context.tokens ? await autoCompactThreshold($) : 0
-  return threshold > 0 && context.tokens >= (threshold * turnEndPercent) / 100
-}
-
-async function compactIfNear($, turnEndPercent) {
-  state.turnEndArmed = false
-  let near = false
-  try {
-    near = await isNearThreshold($, turnEndPercent)
-  } finally {
-    if (!near) state.turnEndArmed = true
-  }
-  if (!near) return
-  const dir = await historyDir($)
-  if (dir) await log($, dir, { event: 'turn-end-compact', percent: turnEndPercent })
-  // A headless host (the desktop app, the SDK, -p) refuses $.session.compact:
-  // compaction there runs as a /compact command, which queues until the session is idle.
-  $.clock.after(1500, () => {
-    $.session.compact()
-      .catch(() => $.command.run({ command: 'compact' }))
-      .catch(async (err) => {
-        state.turnEndArmed = true
-        if (dir) await log($, dir, { event: 'turn-end-compact-failed', error: String(err && err.message ? err.message : err).slice(0, 300) })
-      })
-  })
-}
-
 export function register(on, options) {
-  const turnEndPercent = Number(options?.turnEndPercent ?? 90)
   const verbatimTokens = Number(options?.verbatimUserTokens ?? 8000)
 
   state.pending = null // blocks for the next summary row of the main conversation
-  state.turnEndArmed = true // one turn-end compaction per context window
-  state.threshold = null // { value, at }: the auto-compact threshold, cached
   state.pruned = false
 
   on('session.compact', async ($, e, next) => {
@@ -139,21 +104,33 @@ export function register(on, options) {
       return next(down)
     }
 
+    // Claude Code precomputes the summary in the background (trigger "precompute", which runs this
+    // hook, so the precomputed summary already follows our instructions) and swaps it in when the
+    // automatic compaction comes due. It discards that summary ("precomputed compact: discarded
+    // (hook_rewrite)" in its debug log) if a hook adds instructions to the compaction that would use
+    // it, so that one gets none from us. Verified 12-03 on Claude Code 2.1.334 with a debug log:
+    // before this, every desktop chat's precompute was thrown away and the summary ran from scratch.
+    // If the engine refuses the precomputed summary for another reason, that one compaction runs
+    // without the handoff instructions; the verbatim messages and history pointer still go.
+    const usesPrecompute = e.trigger === 'auto' && state.precomputed
     let prep = null
     let down = e
     try {
       prep = await prepare($, e, verbatimTokens)
-      const extra = lib.handoffInstructions(prep.verbatim[0]?.text)
-      down = { ...e, instructions: lib.joinInstructions(e.instructions, extra) }
-    } catch {
+      if (!usesPrecompute) {
+        const extra = lib.handoffInstructions(prep.verbatim[0]?.text)
+        down = { ...e, instructions: lib.joinInstructions(e.instructions, extra) }
+      }
+    } catch (err) {
       prep = null
       down = e
     }
 
     const result = await next(down)
+    if (e.trigger === 'precompute') state.precomputed = Array.isArray(result?.messages) && result.messages.length > 0
+    else if (e.trigger === 'auto') state.precomputed = false // used now, or refused and summarized afresh
 
     try {
-      if (result && Array.isArray(result.messages) && e.trigger !== 'precompute') state.turnEndArmed = true
       if (result && Array.isArray(result.messages) && prep) {
         const kept = new Set(result.messages.map((m) => m.handle).filter(Boolean))
         const verbatim = prep.verbatim.filter((v) => !v.handle || !kept.has(v.handle))
@@ -217,13 +194,5 @@ export function register(on, options) {
     } catch {
       return result
     }
-  })
-
-  on('turn.complete', async ($, e, next) => {
-    const result = await next(e)
-    if (turnEndPercent > 0 && state.turnEndArmed && !e.agentId && e.reason === 'answer') {
-      compactIfNear($, turnEndPercent).catch(() => {})
-    }
-    return result
   })
 }

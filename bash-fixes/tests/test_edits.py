@@ -962,7 +962,8 @@ class Recovery(Base):
         self.assertEqual(again.returncode, 2)
         self.assertIn(f"to run it there: edits < {kept}".encode(), again.stderr)
         self.assertNotIn(b"run again", again.stderr)
-        ok = self.cli(open(kept, "rb").read(), cwd=self.dir)
+        with open(kept, "rb") as saved:
+            ok = self.cli(saved.read(), cwd=self.dir)
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertEqual(self.get(f"{self.dir}/sub/a.md"), b"y\n")
 
@@ -1038,6 +1039,83 @@ class Cli(Base):
         self.assertEqual(self.cli(b"junk\n").returncode, 2)
         self.assertEqual(self.cli(b"", "--help").returncode, 0)
         self.assertEqual(self.get(f"{self.dir}/a.md"), b"y\n")
+
+    def test_path_expands_environment_variables(self):
+        os.makedirs(f"{self.dir}/sub", exist_ok=True)
+        self.put("sub/a.md", b"x\n")
+        env = {**os.environ, "EDITS_TEST_DIR": f"{self.dir}/sub"}
+        ran = subprocess.run([sys.executable, SCRIPT], input=b"=== $EDITS_TEST_DIR/a.md\n--- old\nx\n+++ new\ny\n",
+                             capture_output=True, cwd=self.dir, env=env)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(self.get(f"{self.dir}/sub/a.md"), b"y\n")
+
+
+class Separators(Base):
+    """A bare `---` models put between blocks out of habit (11-30: three misses in one
+    chat, each a `--- ` line between the old text and `+++ new`)."""
+
+    def edit(self, name, data, stdin):
+        path = self.put(name, data)
+        code, out, err = self.run_edits(stdin.replace("FILE", path))
+        return code, out, err, self.get(path)
+
+    def test_separator_before_new_is_dropped(self):
+        code, out, err, data = self.edit("a.py", b"a = 1\nb = 2\n",
+                                         "=== FILE\n--- old\na = 1\n--- \n+++ new\na = 10\n")
+        self.assertEqual((code, data), (0, b"a = 10\nb = 2\n"), err)
+        self.assertNotIn("note", out)
+
+    def test_separator_after_new_is_dropped_with_a_note(self):
+        code, out, err, data = self.edit("a.py", b"a = 1\nb = 2\n",
+                                         "=== FILE\n--- old\na = 1\n+++ new\na = 10\n---\n--- old\nb = 2\n"
+                                         "+++ new\nb = 20\n---\n")
+        self.assertEqual((code, data), (0, b"a = 10\nb = 20\n"), err)
+        self.assertIn("input line 6: read the bare `---` after the new text as a separator", out)
+        self.assertIn("input line 11:", out)
+
+    def test_separators_on_both_sides_of_new_are_dropped(self):
+        code, out, err, data = self.edit("a.py", b"a = 1\n", "=== FILE\n--- old\na = 1\n---\n+++ new\na = 10\n---\n")
+        self.assertEqual((code, data), (0, b"a = 10\n"), err)
+        self.assertNotIn("note", out)
+
+    def test_separators_outside_blocks_are_ignored(self):
+        code, out, err, data = self.edit("a.py", b"a = 1\n", "---\n=== FILE\n---\n--- old\na = 1\n+++ new\na = 2\n")
+        self.assertEqual((code, data), (0, b"a = 2\n"), err)
+
+    def test_front_matter_ending_both_blocks_is_content(self):
+        code, out, err, data = self.edit("a.md", b"---\ntitle: x\n---\n---\nbody\n",
+                                         "=== FILE\n--- old\ntitle: x\n---\n+++ new\ntitle: y\n---\n")
+        self.assertEqual((code, data), (0, b"---\ntitle: y\n---\n---\nbody\n"), err)
+
+    def test_dash_in_the_file_after_old_text_is_refused_as_ambiguous(self):
+        code, out, err, data = self.edit("a.md", b"---\ntitle: x\n---\nbody\n",
+                                         "=== FILE\n--- old\ntitle: x\n---\n+++ new\ntitle: y\n")
+        self.assertEqual((code, data), (1, b"---\ntitle: x\n---\nbody\n"))
+        self.assertIn("input line 4: the `---` ending the `--- old` text is in the file", err)
+        self.assertIn("`\\---` if it's content", err)
+
+    def test_escaped_dash_is_content(self):
+        code, out, err, data = self.edit("a.md", b"---\ntitle: x\n---\nbody\n",
+                                         "=== FILE\n--- old\ntitle: x\n\\---\n+++ new\ntitle: y\n=== FILE\n"
+                                         "--- old\nbody\n+++ new\nbody\n\\---\n")
+        self.assertEqual((code, data), (0, b"---\ntitle: y\nbody\n---\n"), err)
+        self.assertNotIn("note", out)
+
+    def test_block_that_is_only_dashes_is_content(self):
+        code, out, err, data = self.edit("a.md", b"one\nrule\ntwo\n", "=== FILE\n--- old\nrule\n+++ new\n---\n")
+        self.assertEqual((code, data), (0, b"one\n---\ntwo\n"), err)
+
+    def test_range_anchor_separators_are_dropped(self):
+        code, out, err, data = self.edit("a.py", b"def f():\n    return 1\n\ndef g():\n    pass\n",
+                                         "=== FILE\n--- from\ndef f():\n---\n--- until\ndef g():\n---\n+++ new\n"
+                                         "def f():\n    return 2\n")
+        self.assertEqual((code, data), (0, b"def f():\n    return 2\n\ndef g():\n    pass\n"), err)
+
+    def test_parse_marks_possible_separators(self):
+        [(_, [edit])] = edits.parse("=== a\n--- old\nx\n---\n+++ new\ny\n---\n")
+        self.assertEqual((edit.old, edit.new, edit.sep, edit.new_sep, edit.dropped), ("x\n---", "y\n---", True, True, 0))
+        [(_, [edit])] = edits.parse("=== a\n--- old\nx\n+++ new\ny\n---\n")
+        self.assertEqual((edit.new, edit.sep, edit.dropped), ("y", False, 6))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# rx on PATH (the plugin's bin folder), for scripts and shells without
+# hooks/guards.sh (an isolation-worktree subagent's); Claude's other commands run
+# rx.py through the guards.sh function. Usage: rx.py (rx --help).
+# Arguments pass as written (no Git Bash path rewriting), so the script's own
+# path goes in Windows form (C:/...). No $(...) unless linked: each subshell
+# costs ~45 ms on Git Bash.
+here=${BASH_SOURCE[0]}
+[[ -L $here ]] && here=$(readlink -f -- "$here") # Linux links tools into ~/.local/bin
+[[ $here == */* ]] || here=./$here
+[[ $here =~ ^/([A-Za-z])/ ]] && here=${BASH_REMATCH[1]}:${here:2}
+MSYS2_ARG_CONV_EXCL='*' exec python "${here%/*}/rx.py" "$@"

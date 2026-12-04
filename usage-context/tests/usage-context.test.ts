@@ -47,22 +47,31 @@ const BAND = {
   props: { hasSurvey: false, isWorking: false, maxRows: 8, bodyColumns: 120, scroll: { offset: 0, bodyRows: 8 }, view: {} },
 } as const
 
+// A test sets this to replace the environment the mod sees (Windows by default); null keeps the default.
+let env: Record<string, string> | null = null
+
+// Every fs.read path, for tests that check which files were read.
+const readPaths: string[] = []
+
+// A test sets this to take over session.usage (to hold or fail a count); null leaves the default reading.
+let onUsage: ((e: any) => any) | null = null
+
 function stubs(on: any, store: Map<string, unknown>, rateLimits: unknown[], band: unknown = { type: 'engine', ref: 1 }, opened: string[] = []) {
   const clock = mock.clock(on, { now: NOW })
   on('store.get', ($: any, e: any) => ({ value: store.get(e.key) }))
   on('store.set', ($: any, e: any) => (store.set(e.key, e.value), { value: undefined }))
   on('store.delete', ($: any, e: any) => (store.delete(e.key), { value: undefined }))
   on('store.keys', () => ({ value: [...store.keys()] }))
-  on('env.get', ($: any, e: any) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Users\\x' : undefined }))
-  on('fs.read', ($: any, e: any) => ({
+  on('env.get', ($: any, e: any) => ({ value: (env ?? { USERPROFILE: 'C:\\Users\\x' })[e.name] }))
+  on('fs.read', ($: any, e: any) => (readPaths.push(e.path), {
     value: String(e.path).endsWith('.claude.json') ? JSON.stringify({ oauthAccount: { organizationRateLimitTier: 'default_claude_max_5x' } }) : '{}',
   }))
   on('ui.open', ($: any, e: any) => (opened.push(e.id), { value: { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
   on('command.register', () => ({ value: undefined }))
   on('session.start', () => ({ cwd: '/work' }))
-  on('session.usage', () => ({
-    value: {
+  on('session.usage', async ($: any, e: any) => ({
+    value: (onUsage && (await onUsage(e))) ?? {
       context: { tokens: 146_000, window: 1_000_000, percent: 15, breakdown },
       rateLimits,
     },
@@ -130,6 +139,26 @@ test('a fast recent pace shows full-in time and saves samples', async ($, on) =>
   await ui.unmount()
 })
 
+test('/burn prints each window with its rate, ending, and a verdict', async ($, on) => {
+  const store = new Map<string, unknown>()
+  // 40 minutes ago the window stood at 30%; now it is 52%: fast enough to fill before the reset.
+  store.set('rl:main:five_hour:' + Math.round((NOW + 3 * HOUR) / HOUR), [[NOW - 40 * 60_000, 30]])
+  stubs(on, store, limits(52))
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  const out: any = await ($ as any).command.run({ command: 'burn', args: '' })
+  expect(out.isTextDisplayOnly).toBe(true)
+  expect(out.text).toMatch(/^Plan usage \(Max 5x\)\n5h: 52% · now 3\d%\/h · budget 16%\/h · full in \S+ · resets in 3h00m/)
+  expect(out.text).toMatch(/\nWeek: 7% · /)
+  expect(out.text).toMatch(/\nSlow down: at this pace the 5h window runs out in \S+, before it resets\.$/)
+})
+
+test('/burn says on pace when every window ends under 90%', async ($, on) => {
+  stubs(on, new Map(), [{ kind: 'seven_day', percentUsed: 5, resetsAt: new Date(NOW + 166 * HOUR).toISOString() }])
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  const out: any = await ($ as any).command.run({ command: 'burn', args: '' })
+  expect(out.text).toMatch(/\nOn pace: every window ends under 90%\.$/)
+})
+
 test('before any reading the band says it is waiting', async ($, on) => {
   stubs(on, new Map(), [])
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
@@ -176,10 +205,13 @@ test('a window that started over mid-way (a plan upgrade) ignores the old count'
   await ui.unmount()
 })
 
+// Off Windows the engine resolves "C:\\x" against the plugin folder; drop everything before the drive letter.
+const driveOnward = (path: string) => String(path).replace(/^.*?(?=[A-Za-z]:[\\/])/, '')
+
 test('a live reading refreshes the saved fallback', async ($, on) => {
   const writes: Record<string, string> = {}
   stubs(on, new Map(), limits(52))
-  on('fs.write', ($: any, e: any) => ((writes[e.path] = e.text), { value: undefined }))
+  on('fs.write', ($: any, e: any) => ((writes[driveOnward(e.path)] = e.text), { value: undefined }))
   await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
   const saved = JSON.parse(writes['C:\\Users\\x\\.claude\\statusline-limits.json'] ?? '{}')
   expect(saved.five_hour).toEqual({ used_percentage: 52, resets_at: Math.round((NOW + 3 * HOUR) / 1000) })
@@ -199,6 +231,23 @@ test('a lower figure is a stale reading until it lasts, then the samples start o
   await clock.advance(16 * 60_000)
   await ($ as any).session.measure({ context: { tokens: 1, window: 2 }, rateLimits: limits(6), changed: ['rateLimits'] })
   expect(store.get(id)).toEqual([[NOW + 16 * 60_000, 6]])
+})
+
+test('a reading near the top restarts the low-figure timer', async ($, on) => {
+  const store = new Map<string, unknown>()
+  const id = 'rl:main:five_hour:' + Math.round((NOW + 3 * HOUR) / HOUR)
+  store.set(id, [[NOW - 40 * 60_000, 80]])
+  const clock = stubs(on, store, limits(5))
+  on('session.measure', ($: any, e: any) => ({ changed: e.changed }))
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  const measure = (p: number) => ($ as any).session.measure({ context: { tokens: 1, window: 2 }, rateLimits: limits(p), changed: ['rateLimits'] })
+  // 10 minutes later a figure near the top (not saved), then 10 more minutes of a low one:
+  // the low figure has lasted only 10 minutes since the near-top reading.
+  await clock.advance(10 * 60_000)
+  await measure(79)
+  await clock.advance(10 * 60_000)
+  await measure(5)
+  expect(store.get(id)).toEqual([[NOW - 40 * 60_000, 80]])
 })
 
 test('a burst fades toward the usual pace instead of running on to the reset', async ($, on) => {
@@ -222,13 +271,14 @@ test('a burst fades toward the usual pace instead of running on to the reset', a
   await ui.unmount()
 })
 
-test("another plugin's band (a form) gets the band to itself", async ($, on) => {
-  // Beneath this mod: another plugin drawing its form in the band.
-  stubs(on, new Map(), limits(52), { type: 'Text', props: {}, children: ['a form'] })
+test("another plugin's band rows are stacked with the usage rows by the engine", async ($, on) => {
+  // Another plugin drawing a line in the band: the engine asks each plugin
+  // separately, so both trees show and neither hides the other.
+  stubs(on, new Map(), limits(52), { type: 'Text', props: {}, children: ['a line'] })
   await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
-  expect(await ui.find({ type: 'Text', text: 'a form' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^ +52%$/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'a line' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^ +52%$/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -245,6 +295,21 @@ async function step($: any, agentId?: string) {
     // drain the stream
   }
 }
+
+test('finished 5h windows are recorded with the figure they ended at', async ($, on) => {
+  const store = new Map<string, unknown>()
+  for (const hoursAgo of [20, 15]) {
+    const reset = NOW - hoursAgo * HOUR
+    store.set('rl:main:five_hour:' + Math.round(reset / HOUR), [[reset - 4 * HOUR, 5], [reset - 10 * 60_000, 55]])
+  }
+  stubs(on, store, limits(52))
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  const saved = store.get('win:main') as any[]
+  expect(saved).toEqual([
+    { r: Math.round((NOW - 20 * HOUR) / HOUR), p: 55 },
+    { r: Math.round((NOW - 15 * HOUR) / HOUR), p: 55 },
+  ])
+})
 
 test('every response adds its tokens and the measured cost to this session’s hours', async ($, on) => {
   const store = new Map<string, unknown>()
@@ -264,41 +329,9 @@ test('every response adds its tokens and the measured cost to this session’s h
   // Main loop and subagent alike, by model: input, output, cache read, cache write, calls.
   expect(bucket.m['opus-5-5']).toEqual([2_000, 1_000, 180_000, 17_000, 2])
   expect(bucket.usd).toBe(1.5)
-
-  for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await $.ui.mount({ ...PANE, surface })
-    expect(await ui.find({ type: 'Text', text: 'Usage stats' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: '200k tokens  $1.50' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^in 2k · out 1k · cache read 180k · write 17k · 2 calls$/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /Models this week: opus-5-5 100%/ })).toBeDefined()
-    await ui.unmount()
-  }
-})
-
-test('finished 5h windows give the share of the weekly limit one window is', async ($, on) => {
-  const store = new Map<string, unknown>()
-  const weekReset = NOW + 4 * 24 * HOUR
-  const week: [number, number][] = []
-  // Three finished windows, 10, 15 and 20 hours ago: each moved 5h by 50 points and the week by 4.
-  let wk = 10
-  for (const hoursAgo of [20, 15, 10]) {
-    const reset = NOW - hoursAgo * HOUR
-    const opened = reset - 5 * HOUR
-    store.set('rl:main:five_hour:' + Math.round(reset / HOUR), [[opened + 10 * 60_000, 5], [reset - 10 * 60_000, 55]])
-    week.push([opened + 5 * 60_000, wk], [reset - 15 * 60_000, wk + 4])
-    wk += 4
-  }
-  store.set('rl:main:seven_day:' + Math.round(weekReset / HOUR), week)
-  stubs(on, store, limits(52))
-  on('session.id', () => ({ value: 'sess-2' }))
-  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
-  // 4 weekly points per 50 five-hour points: a full window is 8% of the week, 12.5 windows.
-  const saved = store.get('win:main') as any[]
-  expect(saved.length).toBe(3)
-  expect(saved[0]).toMatchObject({ p: 55, d5: 50, dw: 4 })
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /^One 5h window ≈ 8\.0% of the week, about 13 windows a week \(3 windows\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^5h windows end near 55% on average \(3 in 30 days\)$/ })).toBeDefined()
+  // The Usage stats view is gone; the log only feeds the forecast.
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: 'Usage stats' })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -319,17 +352,68 @@ test('a quiet session’s hours are merged into the account’s and its key remo
   expect(store.has('merge')).toBe(false)
 })
 
+test('hours the user usually sleeps add almost nothing to the forecast', async ($, on) => {
+  const store = new Map<string, unknown>()
+  const id = 'rl:main:five_hour:' + Math.round((NOW + 3 * HOUR) / HOUR)
+  // The same fast pace that fills the window in the test above, but for two
+  // weeks, on the other account, the next 8 hours of the day have been idle.
+  store.set(id, [[NOW - 40 * 60_000, 30]])
+  const hours: Record<number, { usd: number; m: object }> = {}
+  const nowHour = Math.floor(NOW / HOUR)
+  for (let k = 1; k <= 14 * 24; k++) if ((24 - (k % 24)) % 24 >= 8) hours[nowHour - k] = { usd: 5, m: {} }
+  store.set('toks:.claude-work', hours)
+  stubs(on, store, limits(52))
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^full in / })).toBeUndefined()
+  const end = await ui.find({ type: 'Text', text: /^ends near \d+%$/ })
+  expect(end).toBeDefined()
+  expect(Number(/(\d+)%/.exec(JSON.stringify(end))![1])).toBeLessThan(70)
+  await ui.unmount()
+})
+
+test('the context is re-read after a main-loop response, at most every 10 seconds, not after a subagent’s', async ($, on) => {
+  const clock = stubs(on, new Map(), limits(52))
+  let reads = 0
+  let tokens = 100_000
+  onUsage = (e) => {
+    if (e.breakdown !== 'summary') return null
+    reads++
+    return { context: { tokens, window: 1_000_000, percent: tokens / 10_000, breakdown }, rateLimits: [] }
+  }
+  on('turn.step', async function* (_$: any, e: any): AsyncGenerator<any, any> {
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: { model: 'claude-opus-5-5' } }
+  })
+  const step = async (agentId?: string) => {
+    for await (const _ of $.turn.step({ turnId: 't', index: 0, model: 'claude-opus-5-5', messageCount: 1, agentId })) {
+      // drain the stream
+    }
+  }
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+  const atStart = reads
+  await step('agent-1')
+  expect(reads).toBe(atStart)
+  await step()
+  expect(reads).toBe(atStart + 1)
+  await step()
+  expect(reads).toBe(atStart + 1)
+  tokens = 200_000
+  await clock.advance(11_000)
+  await step()
+  expect(reads).toBe(atStart + 2)
+  onUsage = null
+})
+
 test('the band keeps the usage rows while the side pane is open', async ($, on) => {
   stubs(on, new Map(), limits(52))
   await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  // The pane is the extra view: stats always open there.
-  expect(await pane.find({ type: 'Text', text: 'Usage stats' })).toBeDefined()
+  // The pane is the extra view: plan usage and the context breakdown, no stats.
+  expect(await pane.find({ type: 'Text', text: 'Plan usage' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: 'Usage stats' })).toBeUndefined()
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
   expect(await band.find({ type: 'Text', text: /^ +52%$/ })).toBeDefined()
-  expect(await band.find({ key: 'stats' })).toBeDefined()
-  // The band has no stats view of its own; they live in the pane.
-  expect(await band.find({ type: 'Text', text: 'Usage stats' })).toBeUndefined()
+  expect(await band.find({ key: 'details' })).toBeDefined()
   await band.unmount()
   await pane.unmount()
 })
@@ -347,16 +431,87 @@ test('the Desktop band keeps one row per window at a width that stacks the termi
   await terminal.unmount()
 })
 
-test('the band’s Stats button opens the side pane and leaves the closed setting alone', async ($, on) => {
+test('Exact count shows Counting…, ignores a second request, and says why a count failed', async ($, on) => {
+  stubs(on, new Map(), limits(52))
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  let counts = 0
+  let release = () => {}
+  const gate = new Promise<void>((r) => (release = r))
+  onUsage = async (e) => {
+    if (e.breakdown !== 'full') return null
+    counts++
+    await gate
+    throw new Error('count refused')
+  }
+  const first = ui.press({ key: 'exact' })
+  await new Promise((r) => setTimeout(r, 20))
+  expect(await ui.find({ type: 'Text', text: 'Counting…' })).toBeDefined()
+  expect(await ui.find({ key: 'exact' })).toBeUndefined()
+  release()
+  await first
+  expect(counts).toBe(1)
+  expect(await ui.find({ type: 'Text', text: 'Counting…' })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^Count failed: / }))?.text).toMatch(/^Count failed: .+/)
+  expect(await ui.find({ key: 'exact' })).toBeDefined()
+  // Trying again clears the message and counts for real.
+  onUsage = null
+  await ui.press({ key: 'exact' })
+  expect(await ui.find({ type: 'Text', text: /^Count failed/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'counted by the API' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the band’s Details button opens the side pane and leaves the closed setting alone', async ($, on) => {
   const store = new Map<string, unknown>([['paneHidden', true]])
   const opened: string[] = []
   stubs(on, store, limits(52), undefined, opened)
   await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
   expect(opened).toEqual([])
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
-  await band.press({ key: 'stats' })
+  await band.press({ key: 'details' })
   expect(opened).toEqual(['usage-context'])
   expect(store.get('paneHidden')).toBe(true)
-  expect(await band.find({ type: 'Text', text: 'Usage stats' })).toBeUndefined()
   await band.unmount()
 })
+
+test('the desktop band shows context as a dial whose tooltip lists what fills it; the terminal as text', async ($, on) => {
+  stubs(on, new Map(), limits(52))
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+  const desktop = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  const dials = (await desktop.findAll({ type: 'Svg' })).filter((s: any) => s.props.alt.startsWith('Context'))
+  expect(dials.length).toBe(1)
+  expect(dials[0]?.props.isInteractive).toBe(true)
+  expect(dials[0]?.props.source).toContain('<title>Context 37%  (146k / 400k)')
+  expect(dials[0]?.props.source).toMatch(/Messages +\d/)
+  await desktop.unmount()
+  const terminal = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await terminal.find({ type: 'Text', text: 'context ' })).toBeDefined()
+  await terminal.unmount()
+})
+
+// Linux: no USERPROFILE, forward slashes; CLAUDE_CONFIG_DIR gets the same treatment.
+for (const [name, vars, limitsPath] of [
+  ['HOME', { HOME: '/home/x' }, '/home/x/.claude/statusline-limits.json'],
+  ['CLAUDE_CONFIG_DIR', { HOME: '/home/x', CLAUDE_CONFIG_DIR: '/home/x/.claude-two/' }, '/home/x/.claude-two/statusline-limits.json'],
+] as const) {
+  test(`with only ${name} set (Linux), the plan is read and the fallback saved under / paths`, async ($, on) => {
+    env = vars
+    try {
+      readPaths.length = 0
+      const writes: Record<string, string> = {}
+      stubs(on, new Map(), limits(52))
+      on('fs.write', ($: any, e: any) => ((writes[e.path] = e.text), { value: undefined }))
+      await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+      const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+      expect(await ui.find({ type: 'Text', text: 'Max 5x' })).toBeDefined()
+      await ui.unmount()
+      // The test engine runs on Windows and rewrites a POSIX path to C:\..., so compare modulo that.
+      const posix = (p: string) => p.replace(/^[A-Za-z]:/, '').replaceAll('\\', '/')
+      expect(readPaths.map(posix).filter(p => p.endsWith('/.claude.json'))).toEqual([vars.CLAUDE_CONFIG_DIR ? '/home/x/.claude-two/.claude.json' : '/home/x/.claude.json'])
+      expect(Object.keys(writes).map(posix)).toEqual([limitsPath])
+    } finally {
+      env = null
+    }
+  })
+}

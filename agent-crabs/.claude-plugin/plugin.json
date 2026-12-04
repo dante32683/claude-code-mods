@@ -1,7 +1,7 @@
 {
   "name": "agent-crabs",
-  "version": "0.5.6",
-  "description": "Above the prompt, one animated pixel Clawd per running subagent, acting out what it is doing now.",
+  "version": "0.6.1",
+  "description": "Above the prompt, animated Clawd for subagents and background Claude runs, plus a Codex mark for background Codex runs.",
   "author": {
     "name": "dante32683"
   },

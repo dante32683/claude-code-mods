@@ -1,7 +1,14 @@
 import { test, expect } from 'claude-code/testing'
-import { gitHazards, livePeers, gitGuardReason } from '../hooks/git-guard'
+import { gitHazards, livePeers, gitGuardReason, peersDir, resolveDir } from '../hooks/git-guard'
 
 const what = (command: string, own: string[] = []) => gitHazards(command, own).map(h => h.what)
+
+test('autostash is an option only for merge, rebase, and pull, not message or path text', () => {
+  expect(what("git commit -m '--autostash'")).toEqual([])
+  expect(what("git restore -- '--autostash'", ['--autostash'])).toEqual([])
+  for (const sub of ['pull', 'merge', 'rebase'])
+    expect(what(`git ${sub} '--autostash'`)).toEqual([`git ${sub} --autostash`])
+})
 
 test('stash, autostash, and hard resets are caught', () => {
   expect(what('git stash')).toEqual(['git stash'])
@@ -25,6 +32,7 @@ test('merges and pulls that are not fast-forwards are caught', () => {
 test('checkout and restore of paths this chat did not write are caught', () => {
   expect(what('git checkout -- .')).toEqual(['git checkout of .'])
   expect(what('git checkout .')).toEqual(['git checkout of .'])
+  expect(what('git checkout docs/note.md')).toEqual(['git checkout of docs/note.md']) // Codex review 11-30
   expect(what('git checkout HEAD -- TASKS.md')).toEqual(['git checkout of TASKS.md'])
   expect(what('git restore NOW.md')).toEqual(['git restore of NOW.md'])
   expect(what('git restore --worktree --staged projects/x')).toEqual(['git restore of projects/x'])
@@ -47,6 +55,7 @@ test('safe shapes pass', () => {
     'git pull -q --ff-only origin main',
     'git checkout main',
     'git checkout -b topic',
+    'git checkout feature/x',
     'git restore --staged TASKS.md',
     'git merge-base HEAD origin/main',
     'git status --short && git log --oneline -3',
@@ -60,8 +69,20 @@ test('safe shapes pass', () => {
 
 test('the folder comes from git -C or a cd before it', () => {
   expect(gitHazards('git -C "C:/Users/x/proj" stash')).toEqual([{ what: 'git stash', dir: 'C:/Users/x/proj' }])
-  expect(gitHazards('cd /c/Users/x/dev/mods && git status && git stash')).toEqual([{ what: 'git stash', dir: '/c/Users/x/dev/mods' }])
+  expect(gitHazards('cd /c/Users/x/dev/project && git status && git stash')).toEqual([{ what: 'git stash', dir: '/c/Users/x/dev/project' }])
   expect(gitHazards('git reset --hard')).toEqual([{ what: 'git reset --hard', dir: undefined }])
+})
+
+test('git ignores quoted prose and data heredocs, while shell heredocs execute', () => {
+  for (const command of [
+    "echo 'one\ngit stash\nthree'",
+    'git commit -m "literal ; git stash && cd imaginary"',
+    "cat <<'DATA'\ngit reset --hard\nDATA",
+    'echo "cat <<FAKE"\ngit status',
+  ]) expect(what(command)).toEqual([])
+  expect(what("bash <<'SH'\ngit stash\nSH")).toEqual(['git stash'])
+  expect(gitHazards('git -C "C:/a;b&c" stash')).toEqual([{ what: 'git stash', dir: 'C:/a;b&c' }])
+  expect(gitHazards('cd "C:/a;b&c" && git stash')).toEqual([{ what: 'git stash', dir: 'C:/a;b&c' }])
 })
 
 test('only live chats in the same checkout count', () => {
@@ -83,8 +104,9 @@ test('only live chats in the same checkout count', () => {
   expect(reason).toContain('[git-solo]')
 })
 
-const PEERS = 'C:/T/claude-peers'
 function engine(on: any, beats: object[], ran: string[]) {
+  on('session.info', () => ({ value: { platform: 'win32' } }))
+  on('env.set', () => ({ value: {} }))
   on('process.run', ($: any, e: any) => {
     const argv: string[] = e.argv
     if (argv[0] === 'cmd') return { value: { exitCode: 0, stdout: 'C:\\T\r\n', stderr: '' } }
@@ -109,10 +131,10 @@ test('a stash is refused while another chat works in the checkout, and runs alon
   await ($ as any).tool.call({ tool: 'Bash', command: 'git stash' })
   expect(ran.at(-1)).not.toContain('refused')
 
-  beats.push({ id: 'peer', checkout: 'c:/users/x/proj', title: 'Math 2', working: true, files: [], updated: 4_990_000 })
+  beats.push({ id: 'peer', checkout: 'c:/users/x/proj', title: 'Docs cleanup', working: true, files: [], updated: 4_990_000 })
   await ($ as any).tool.call({ tool: 'Bash', command: 'git stash' })
   expect(ran.at(-1)).toContain('refused, so nothing in this command ran: git stash in C:/Users/x/proj')
-  expect(ran.at(-1)).toContain('"Math 2"')
+  expect(ran.at(-1)).toContain('"Docs cleanup"')
 
   await ($ as any).tool.call({ tool: 'Bash', command: 'git stash', description: 'Stash as the user asked [git-solo]' })
   expect(ran.at(-1)).not.toContain('refused')
@@ -122,6 +144,8 @@ test('a stash is refused while another chat works in the checkout, and runs alon
 
 test('an isolation-worktree agent runs commands without the source prefix; others keep it', async ($, on) => {
   const ran: string[] = []
+  on('session.info', () => ({ value: { platform: 'win32' } }))
+  on('env.get', () => ({ value: '' }))
   let cwd = 'C:\\Users\\x\\proj\\.claude\\worktrees\\agent-a1b2c3'
   on('session.cwd', (_$: any, _e: any) => ({ value: cwd }) as any)
   on('session.id', () => ({ value: 'me' }))
@@ -140,4 +164,88 @@ test('an isolation-worktree agent runs commands without the source prefix; other
   cwd = 'C:\\Users\\x\\proj'
   await ($ as any).tool.call({ tool: 'Bash', command: 'pwd', agentId: 'a2' })
   expect(ran.at(-1)).toContain("source '")
+})
+
+test('review 2026-11-06: clean -f, forced checkout and switch, subshells, carried cd, --rebase=false', () => {
+  expect(what('git clean -fd')).toEqual(['git clean -f'])
+  expect(what('git clean -fdx')).toEqual(['git clean -f'])
+  expect(what('git clean -nfd')).toEqual([])
+  expect(what('git clean -n')).toEqual([])
+  expect(what('git checkout -f main')).toEqual(['git checkout -f'])
+  expect(what('git switch --discard-changes main')).toEqual(['git switch --discard-changes'])
+  expect(what('git switch main')).toEqual([])
+  expect(gitHazards('(cd /x && git stash)')).toEqual([{ what: 'git stash', dir: '/x' }])
+  expect(gitHazards('cd /x\ngit stash')).toEqual([{ what: 'git stash', dir: '/x' }])
+  expect(gitHazards('(cd /x)\ngit stash')).toEqual([{ what: 'git stash', dir: undefined }])
+  expect(what('git pull --rebase=false')).toEqual(['git pull without --ff-only'])
+  expect(what('git pull --rebase=true')).toEqual([])
+})
+
+test('peersDir and resolveDir follow the platform', () => {
+  expect(peersDir(false, 'C:/T', 'C:/Users/x')).toBe('C:/T/claude-peers')
+  expect(peersDir(false, undefined, 'C:/Users/x')).toBeUndefined()
+  expect(peersDir(true, undefined, '/home/example/')).toBe('/home/example/.cache/claude-peers')
+  expect(peersDir(true, undefined, '')).toBeUndefined()
+  expect(resolveDir('/c/Users/x/example-project', 'C:/w', 'C:/Users/x', false)).toBe('C:/Users/x/example-project')
+  expect(resolveDir('~/example-project', 'C:/w', 'C:/Users/x', false)).toBe('C:/Users/x/example-project')
+  expect(resolveDir('sub', 'C:/w', 'C:/Users/x', false)).toBe('C:/w/sub')
+  // POSIX: /c/... is a real folder, not a drive, and backslashes are kept.
+  expect(resolveDir('/c/data', '/home/example/example-project', '/home/example', true)).toBe('/c/data')
+  expect(resolveDir('~/dev/project', '/home/example/example-project', '/home/example', true)).toBe('/home/example/dev/project')
+  expect(resolveDir('~', '/home/example/example-project', '/home/example', true)).toBe('/home/example')
+  expect(resolveDir('projects', '/home/example/example-project', '/home/example', true)).toBe('/home/example/example-project/projects')
+  expect(resolveDir(undefined, '/home/example/example-project', '/home/example', true)).toBe('/home/example/example-project')
+})
+
+// Two sessions share a checkout on Linux.
+function linuxEngine(on: any, beats: object[], ran: string[], listed: string[] = []) {
+  on('session.info', () => ({ value: { platform: 'linux' } }))
+  on('process.run', ($: any, e: any) => {
+    const argv: string[] = e.argv
+    if (argv[0] === 'git' && argv[2] === '/home/example/example-project') return { value: { exitCode: 0, stdout: '/home/example/example-project\n', stderr: '' } }
+    return { value: { exitCode: 128, stdout: '', stderr: 'not a git repository' } }
+  })
+  on('fs.list', ($: any, e: any) => (listed.push(String(e.path).replaceAll("\\", "/")), { value: beats.map((b: any) => ({ name: b.id + '.json', kind: 'file', size: 10, mtimeMs: 0, isLink: false })) }))
+  on('fs.read', ($: any, e: any) => ({ value: JSON.stringify(beats.find((b: any) => String(e.path).replaceAll("\\", "/").endsWith(`/home/example/.cache/claude-peers/${b.id}.json`))) }))
+  on('fs.write', () => ({ value: undefined }))
+  on('fs.exists', () => ({ value: false }))
+  on('session.id', () => ({ value: 'me' }))
+  on('session.cwd', () => ({ value: '/home/example/example-project' }))
+  on('env.get', ($: any, e: any) => ({ value: e.name === 'HOME' ? '/home/example' : undefined }))
+  on('clock.now', () => ({ value: 5_000_000 }))
+  on('tool.call', { tool: 'Bash' }, ($: any, e: any) => (ran.push(e.command), { result: { stdout: '', stderr: '' } }))
+}
+
+test('on Linux the git guard reads ~/.cache/claude-peers and refuses a stash while a peer works', async ($, on) => {
+  const beats: object[] = [
+    { id: 'me', checkout: '/home/example/example-project', working: true, files: [], updated: 5_000_000 },
+    { id: 'peer', checkout: '/home/example/example-project', title: 'Example chat', working: false, files: ['now.md'], updated: 4_990_000 },
+  ]
+  const ran: string[] = []
+  const listed: string[] = []
+  linuxEngine(on, beats, ran, listed)
+  for (const command of ['git stash', 'git checkout -- .', 'cd ~/example-project && git reset --hard', 'git -C /home/example/example-project restore NOW.md']) {
+    await ($ as any).tool.call({ tool: 'Bash', command })
+    expect(ran.at(-1)).toContain('refused, so nothing in this command ran')
+    expect(ran.at(-1)).toContain('in /home/example/example-project while other Claude chats work there ("Example chat")')
+  }
+  // The test kit runs on Windows and may put a drive in front of the path.
+  expect(listed.some(p => p.endsWith('/home/example/.cache/claude-peers'))).toBe(true)
+  const check = await ($ as any).tool.check({ tool: 'Bash', input: { command: 'git stash' } })
+  expect(check.decision).toBe('deny')
+  // Another repo, or no peer there, runs.
+  await ($ as any).tool.call({ tool: 'Bash', command: 'git -C /srv/other stash' })
+  expect(ran.at(-1)).toBe('git -C /srv/other stash')
+})
+
+test('on Linux every other Bash fix is off: commands run exactly as written', async ($, on) => {
+  const ran: string[] = []
+  linuxEngine(on, [], ran)
+  for (const command of ['git stash', 'rg foo | head -3 && echo ok', 'rm -rf build', "pwsh -Command \"echo $env:X\"", 'cat ~/.claude/CLAUDE.md > /tmp/x']) {
+    await ($ as any).tool.call({ tool: 'Bash', command })
+    expect(ran.at(-1)).toBe(command)
+  }
+  const long = 'echo ' + 'x'.repeat(7000) + '\ngit commit -m y'
+  await ($ as any).tool.call({ tool: 'Bash', command: long })
+  expect(ran.at(-1)).toBe(long)
 })

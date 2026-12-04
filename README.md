@@ -23,26 +23,21 @@ Mods load when a chat starts, so open a new chat after installing.
 
 A little Clawd above the prompt for each subagent that's running, with what it's doing right now. The crab acts it out: reading a book, walking around with a magnifying glass while it searches, writing on paper while it edits, jogging while a command runs, holding a globe while it's on the web, and thinking in between. It throws confetti when the subagent finishes and sits under a rain cloud if it fails. `/crabs-demo` plays every animation.
 
-The animated crabs show in the desktop app; the terminal gets a small text crab.
+Background Bash jobs that launch `claude -p` or `codex exec` also get a row. Each row names the runner, and Codex runs have their own animated mark. Up to three rows stay visible, with the rest listed under `+N`. The desktop app shows the animations, and the terminal uses text glyphs. Live activity for background jobs uses local transcripts and requires `tail` on `PATH`.
 
 ### usage-context
 
-Usage bars above the prompt for your plan's 5-hour and weekly limits: how much you've used, how fast you're using it, and how much per hour or day you can spend and still make the reset. The **Stats** button at the right end of the first row opens a side pane with:
+Usage bars above the prompt show how much of your plan's 5-hour and weekly limits you've used, how fast you're using them, and how much per hour or day you can spend and still make the reset. Forecasts learn when you typically use Claude. The desktop app shows context use as a dial, and the terminal shows a percentage. **Details** opens a pane with a breakdown of the context window, including memory files, MCP tools, agents, and skills.
 
-- tokens (input, output, cache reads and writes) and API-priced cost for this 5-hour window, today, this week, and the last 30 days, plus a list of the last 7 days;
-- estimates learned from finished windows: how much of the weekly limit one full 5-hour window uses, what 1% of each limit buys in tokens and dollars, and where 5-hour windows usually end;
-- this week's model mix;
-- what's filling the context window, by category, with the memory files, MCP tools, agents, and skills behind it.
-
-`/meter` shows or hides the pane. The token log counts only Claude Code's own requests, so chat and phone use, which count toward the same limits, aren't in it. It's kept per account (each `CLAUDE_CONFIG_DIR` separately) in the plugin store for 35 days. The last limits reading is saved to `statusline-limits.json` in your Claude folder.
+`/meter` shows or hides the pane. `/burn` (also `/quota`) prints plan usage, burn rate, and whether you're on pace. It also works in Remote Control. The activity log for the forecast counts Claude Code's own requests and is kept per `CLAUDE_CONFIG_DIR` in the plugin store for 35 days. The last limits reading is saved to `statusline-limits.json` in your Claude folder.
 
 ### compact-plus
 
-Better compaction. Before each compaction it saves a searchable history file in `~/.claude/compact-history/`. Tool inputs are capped at 2,000 characters and tool results at 12,000; the original `.jsonl` transcript retains full tool payloads. Recent user messages may also be kept word for word in the summary, capped at 8,000 characters each and by the `verbatimUserTokens` budget in total. Use the transcript for full long messages and tool payloads. The summary is written as a handoff, instruction files are re-read afterward, and when a turn ends close to the auto-compact limit it compacts right away instead of mid-task. History older than 30 days is deleted. Options: `turnEndPercent` and `verbatimUserTokens`.
+Before Claude Code compacts, compact-plus saves a searchable history file in `~/.claude/compact-history/`. The saved history caps tool inputs at 2,000 characters and tool results at 12,000. The original `.jsonl` transcript retains full tool payloads. The summary uses handoff-style instructions and can keep recent user messages verbatim, up to 8,000 characters per message and within the `verbatimUserTokens` budget. It preserves precomputed summaries and refreshes instruction files from disk. History older than 30 days is deleted. Claude Code controls when compaction runs.
 
 ### repo-peers
 
-Tells Claude when other Claude chats are working in the same repo (same checkout or another worktree) and which files they've edited (including files Bash writes through `edits` or `cat >`), so it can coordinate before work collides. The note is one line per peer: working or idle, whether it's a new chat, and its three latest files (temp files left out; files you also edited are listed in full). A chat that starts working while yours is mid-task, or one that started and finished in between, is named right away, not at your next message. Windows only for now.
+Records which checkouts Claude chats are working in and which files they've edited, including writes through `edits` or `cat >`. Install it alongside `bash-fixes` to protect other chats' uncommitted edits in a shared checkout. It records activity on Windows, Linux, and macOS without adding chat notices.
 
 ### aside
 
@@ -52,17 +47,20 @@ Tells Claude when other Claude chats are working in the same repo (same checkout
 
 Windows Git Bash only. It fixes a few ways Claude's Bash tool breaks there: very long commands get cut off or mangled, arguments starting with `/` get turned into Windows paths (`rg` patterns, `gh api` endpoints like `/repos/x`, phone paths like `/sdcard` in `adb`, and `/switches` for `powercfg`, `schtasks`, `reg`, and other Windows tools), a bare `rg pattern` that waits forever on the tool's open stdin, `sed -i` doesn't say when nothing changed, and `rm "${DIR:?}"/...` keeps asking for approval. It also stops a `git commit` from running after a failed check or edit earlier in the same command (pipefail where a pipe gates the rest, and `bash -e` for multi-line commands, since the tool's own shell ignores `set -e`).
 
-It adds an `edits` command for exact-text edits from a heredoc: nothing is written unless every edit matches, each file keeps its line endings, a `--- from` / `--- until` range replaces a block without retyping it, and a miss says why (whitespace, blank lines, invisible or private-use characters shown as `<U+XXXX>`, the nearest line) and keeps the input for `edits --retry`. Range runs save an `edits --undo`.
+`edits` makes exact-text edits from a quoted heredoc. It checks every match before writing, preserves each file's line endings, and accepts `~` and environment variables in file headers. A `--- from` / `--- until` range replaces a block without retyping it. A miss explains the closest match and saves the input for `edits --retry`. Range runs save an `edits --undo`.
 
-It refuses a few commands that go wrong quietly, saying what to run instead:
+It refuses a few commands that go wrong quietly and explains what to run instead. Inline Python or Node file rewrites now run with a note suggesting `edits`.
 
 - a `$` inside a double-quoted `pwsh -Command` body, which Bash expands first;
-- an inline `python` or `node` script that rewrites a file with `replace` or slicing (use `edits`, or put `[script-edit]` in the description);
 - a Monitor or background job built on `tail -f` with no end, which outlives what it watches;
 - a job detached with a trailing `&` or `nohup`, which outlives the call's hidden console so that every console program it starts later opens a terminal window (use `run_in_background`, or end the command with `wait`);
+- root-wide `find`, bare `Start-Process notepad`, and Visual Basic deletes that can silently skip the Recycle Bin;
+- foreground sleeps of at least 25 seconds on Windows and main-chat commands that can clearly take more than two minutes;
 - with `repo-peers` installed, git commands that can throw away another chat's uncommitted work (`stash`, `--autostash`, `reset --hard`, a merge or pull that isn't a fast-forward, checking out paths this chat didn't write) in a checkout where another chat is working; `[git-solo]` in the description skips it.
 
-In the Desktop app, a command that writes `HKCU` gets a note: the app is an MSIX package, so those writes land in its private registry, and the note gives the `explorer.exe` route that writes the real one.
+In the desktop app, reads and writes to `HKCU` can hit the MSIX package's registry. `outside` runs PowerShell against the normal user registry. `screen-color` checks and changes Windows auto color management for screenshots. `ff` finds files by name with `fd` for a repository or folder, or with Everything's `es.exe` for a machine-wide search. `rx` runs quoted Bash or PowerShell scripts over SSH and supports file transfers and Windows desktop actions. `publish` pushes commits from a shared checkout while leaving working files in place. Each command has `--help`.
+
+The Git and long-foreground guards also work on POSIX hosts. In Claude Code's auto permission mode, Windows commands run as written, with guard refusals and result notes still applied.
 
 ## Development
 

@@ -1,28 +1,38 @@
 import { test, expect } from 'claude-code/testing'
 import {
-  detachedJobReason,
+  recycleDialogsReason,
   guardRmTargets,
   hasExpandedPwshDollar,
-  hkcuWriteNote,
+  hkcuNote,
+  ps1Paths,
   editsHeredocProblem,
   editsReason,
+  rxReason,
+  detachedJobReason,
+  rootFindReason,
+  bareNotepadReason,
   endlessFollow,
+  longSleepReason,
+  longForegroundReason,
   hasUnquotedEditsHeredoc,
   needsErrexit,
   needsPipefail,
   rmAskAdvice,
   openMode,
   rewritesFileInScript,
-  scriptEditReason,
+  scriptEditNote,
   topLevelLines,
   withGuards,
   withPipefail,
 } from '../hooks/guards'
 
+const hkcuReadNote = (command: string, scripts: string[] = []) => hkcuNote(command, 'read', scripts)
+const hkcuWriteNote = (command: string, scripts: string[] = []) => hkcuNote(command, 'write', scripts)
+
 test('a double-quoted pwsh body with $ is caught', () => {
   expect(hasExpandedPwshDollar('pwsh -NoProfile -Command "1,2 | % { $_ * 10 }"')).toBe(true)
   expect(hasExpandedPwshDollar('cd x && pwsh -NoProfile -Command "Get-Item $env:TEMP"')).toBe(true)
-  expect(hasExpandedPwshDollar('powershell.exe -c "$(Get-Date)"')).toBe(true)
+  expect(hasExpandedPwshDollar('powershell.exe -c "$(Get-Date)"')).toBe(false)
 })
 
 test('safe pwsh calls pass', () => {
@@ -32,15 +42,15 @@ test('safe pwsh calls pass', () => {
   expect(hasExpandedPwshDollar('echo "$HOME" && pwsh -Command \'Get-Date\'')).toBe(false)
 })
 
-test('a variable the command sets itself passes; others are still caught', () => {
+test('Bash interpolation passes; assignments inside PowerShell are caught', () => {
   expect(hasExpandedPwshDollar('S="C:/tmp" && pwsh -NoProfile -Command "Get-Item \'$S/a.ttf\'"')).toBe(false)
   expect(hasExpandedPwshDollar('export DIR=/x; pwsh -Command "ls ${DIR}"')).toBe(false)
   expect(hasExpandedPwshDollar('for f in *.ttf; do pwsh -Command "Get-Item $f"; done')).toBe(false)
   expect(hasExpandedPwshDollar('S=1 && pwsh -Command "\\$g = 2; $S + \\$g"')).toBe(false)
   // Set elsewhere, a PowerShell variable without its backslash, or a subexpression.
-  expect(hasExpandedPwshDollar('pwsh -Command "Get-Item \'$S/a.ttf\'"')).toBe(true)
+  expect(hasExpandedPwshDollar('pwsh -Command "Get-Item \'$S/a.ttf\'"')).toBe(false)
   expect(hasExpandedPwshDollar('S=1 && pwsh -Command "$g = 2; $S + $g"')).toBe(true)
-  expect(hasExpandedPwshDollar('S=1 && pwsh -Command "$(Get-Date)"')).toBe(true)
+  expect(hasExpandedPwshDollar('S=1 && pwsh -Command "$(Get-Date)"')).toBe(false)
 })
 
 test('pwsh calls quoted in a heredoc body pass', () => {
@@ -87,8 +97,8 @@ test('an edits heredoc that ends early or never ends is caught', () => {
 })
 
 test('commands get the guards sourced first', () => {
-  expect(withGuards('rg x', 'C:\\plugins\\bash-fixes')).toBe(
-    "source 'C:/plugins/bash-fixes/hooks/guards.sh' 2>/dev/null; rg x",
+  expect(withGuards('rg x', 'C:\\Users\\d\\project\\bash-fixes')).toBe(
+    "source 'C:/Users/d/project/bash-fixes/hooks/guards.sh' 2>/dev/null; rg x",
   )
 })
 
@@ -143,6 +153,17 @@ test('rm asks the guard cannot clear get advice', () => {
   expect(home).not.toContain('requires explicit approval')
 })
 
+test('the double-dollar-paren parser failure gets advice only when no rm runs', () => {
+  const reason =
+    'This command could not be checked for dangerous rm operations: the shell may read it differently than it was parsed. This requires explicit approval.'
+  const dd = '$$' + '('
+  const edit = `edits <<'E'\n=== a.js\n--- old\nx\n+++ new\nfor (const el of ${dd}".c")) el.x = 1;\nE`
+  expect(rmAskAdvice(reason, edit)).toContain('Write tool')
+  expect(rmAskAdvice(reason, `rm -f a && echo '${dd}b)'`)).toBeUndefined()
+  expect(rmAskAdvice(reason, 'echo hi')).toBeUndefined()
+  expect(rmAskAdvice(reason)).toBeUndefined()
+})
+
 test('other asks pass through', () => {
   expect(rmAskAdvice(undefined)).toBeUndefined()
   expect(rmAskAdvice('A permission rule denies a command in this shell -c script')).toBeUndefined()
@@ -168,7 +189,7 @@ test('errexit turns on when a git write follows other top-level lines', () => {
   expect(needsErrexit("python edit.py\ngit commit -qam x")).toBe(true)
   expect(needsErrexit("cd repo\nmake check\ngit push")).toBe(true)
   expect(needsErrexit("edits <<'EOF'\n=== a.md\nEOF\ngit -C r commit -qam x")).toBe(true) // a line after the heredoc
-  expect(needsErrexit('git commit -m "subject\n\nbody"')).toBe(true) // a multi-line string counts; harmless
+  expect(needsErrexit('git commit -m "subject\n\nbody"')).toBe(false) // quoted text is one shell command
   expect(needsErrexit('set -euo pipefail\nmake\ngit push')).toBe(true) // its own set -e does nothing in the tool's shell
 })
 
@@ -209,7 +230,7 @@ const SLICE_SCRIPT = [
   'gcc -std=c89 -c em_core.c',
 ].join('\n')
 
-test('an inline script that rewrites a file in place is refused', () => {
+test('an inline script that rewrites a file in place gets an advisory note', () => {
   expect(rewritesFileInScript(SLICE_SCRIPT)).toBe(true)
   for (const c of [
     "python3 - <<'EOF'\nfrom pathlib import Path\np=Path('a.md')\ns=p.read_text()\np.write_text(s.replace('x','y'))\nEOF",
@@ -222,10 +243,10 @@ test('an inline script that rewrites a file in place is refused', () => {
     "cat > a.txt <<'EOF'\nhello\nEOF\npython - <<'EOF'\nt=open('a.md').read()\nopen('a.md','w').write(t.replace('a','b'))\nEOF",
   ])
     expect(rewritesFileInScript(c)).toBe(true)
-  expect(scriptEditReason(SLICE_SCRIPT, 'Fix parsing')).toContain('--- from')
+  expect(scriptEditNote(SLICE_SCRIPT)).toBe('bash-fixes: this script rewrote a file with replace or slicing, which skips a missing match without an error. Check the result (`git diff`). `edits` does this job and fails loudly on a miss.')
 })
 
-test('scripts that read, write elsewhere, or opt out pass', () => {
+test('scripts that read or write elsewhere pass', () => {
   for (const c of [
     "python - <<'EOF'\nt=open('a.c').read()\nprint(t.index('parse'))\nEOF", // reads only
     "python - <<'EOF'\nt=open('tmpl.md').read()\nopen('out.md','w').write(t.replace('X','1'))\nEOF", // another file
@@ -233,12 +254,10 @@ test('scripts that read, write elsewhere, or opt out pass', () => {
     'python scripts/fix.py a.c', // a saved script isn't read
     "cat > notes.md <<'EOF'\nt=open(p).read(); open(p,'w').write(t.replace('a','b'))\nEOF", // no interpreter runs it
     "edits <<'EDITS'\n=== a.md\n--- old\nx\n+++ new\ny\nEDITS",
-    // A JSON round trip after writing a JS file whose source holds .replace(.
+    // A JSON round trip after writing a JS file whose source holds .replace( (2026-11-03).
     "cat > src/quiz.js <<'EOF'\nconst BASE = src.replace(/[^/]*$/, '')\nEOF\nnode -e 'const fs=require(\"fs\");const p=JSON.parse(fs.readFileSync(\"package.json\"));p.x=1;fs.writeFileSync(\"package.json\",JSON.stringify(p))'",
   ])
     expect(rewritesFileInScript(c)).toBe(false)
-  expect(scriptEditReason(SLICE_SCRIPT, 'Re-encode the cp1252 file [script-edit]')).toBeUndefined()
-  expect(scriptEditReason(SLICE_SCRIPT, undefined)).toContain('[script-edit]')
 })
 
 test('open modes come from the argument after the path or mode=', () => {
@@ -253,8 +272,27 @@ test('tail with an end, or without follow, passes', () => {
     expect(endlessFollow(c)).toBeUndefined()
 })
 
+test('HKCU reads get the stale-copy note; writes, explorer, and outside do not', () => {
+  expect(hkcuReadNote('reg query "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"')).toContain('outside')
+  expect(hkcuReadNote("pwsh -NoProfile -Command \"Get-ItemProperty 'HKCU:\\Software\\X'\"")).toBeDefined()
+  expect(hkcuReadNote('pwsh -NoProfile -File check.ps1', ['Get-ItemProperty HKCU:\\Software\\X'])).toBeDefined()
+  expect(hkcuReadNote("outside <<'PS'\nGet-ItemProperty HKCU:\\Software\\X\nPS")).toBeUndefined()
+  expect(hkcuReadNote('reg query "HKLM\\Software\\X"')).toBeUndefined()
+  expect(hkcuReadNote('reg query HKCU\\Environment')).toBeUndefined()
+  expect(hkcuReadNote('echo HKCU is the user hive')).toBeUndefined()
+})
+
 test('HKCU writes get the package-registry note', () => {
-  expect(hkcuWriteNote('reg add "HKCU\\Software\\X" /v A /d 1 /f')).toContain('explorer.exe')
+  expect(hkcuWriteNote('reg add "HKCU\\Software\\X" /v A /d 1 /f')).toContain('outside')
+  const installer = "$key = 'HKCU:\\Control Panel\\Cursors'\nSet-ItemProperty $key Arrow x"
+  expect(hkcuWriteNote('pwsh -NoProfile -File install.ps1', [installer])).toBeDefined()
+  expect(hkcuWriteNote('pwsh -NoProfile -File install.ps1', ['Get-ItemProperty HKCU:\\Software\\X'])).toBeUndefined()
+  expect(hkcuWriteNote('outside install.ps1', [installer])).toBeUndefined()
+  expect(ps1Paths('pwsh -NoProfile -File "C:/a b/install.ps1" -X 1')).toEqual(['C:/a b/install.ps1'])
+  expect(ps1Paths("powershell -ExecutionPolicy Bypass -File ./x.ps1; pwsh -c \"& 'y.ps1'\"")).toEqual(['./x.ps1', 'y.ps1'])
+  expect(ps1Paths('cat > x.ps1 <<EOF\nSet-ItemProperty HKCU:\\X A 1\nEOF\npwsh -File x.ps1')).toEqual(['x.ps1'])
+  expect(ps1Paths('python make.py x.ps1')).toEqual([])
+  expect(ps1Paths('outside x.ps1')).toEqual([])
   expect(hkcuWriteNote("pwsh -NoProfile -Command 'Set-ItemProperty HKCU:\\Software\\X A 1'")).toBeDefined()
   // The path in a variable, as $k = "HKCU:\..."; New-Item $k; Set-ItemProperty $k ...
   expect(hkcuWriteNote("pwsh -Command '$k = \"HKCU:\\Software\\X\"; New-Item $k -Force; Set-ItemProperty $k A 1'")).toBeDefined()
@@ -270,6 +308,8 @@ test('HKCU reads, HKCU\\Environment, HKLM, Explorer hand-offs, and heredoc bodie
   expect(hkcuWriteNote("pwsh -Command '[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(\"Environment\", $true).SetValue(\"Path\", $p)'")).toBeUndefined()
   expect(hkcuWriteNote('reg add "HKLM\\SOFTWARE\\X" /v A /d 1 /f')).toBeUndefined()
   expect(hkcuWriteNote("printf 'reg add HKCU\\\\Software\\\\X /v A /d 1 /f\\r\\n' > x.cmd && explorer.exe x.cmd")).toBeUndefined()
+  expect(hkcuWriteNote("outside <<'PS'\nSet-ItemProperty HKCU:\\Software\\X A 1\nPS")).toBeUndefined()
+  expect(hkcuWriteNote("outside fix.ps1 && reg add HKCU\\Software\\X /v A /d 1 /f")).toBeUndefined()
   expect(hkcuWriteNote("cat > fix.ps1 <<'EOF'\nSet-ItemProperty HKCU:\\Software\\X A 1\nEOF")).toBeUndefined()
   expect(hkcuWriteNote('rg -n "HKCU" notes.md && New-Item -ItemType Directory x')).toBeUndefined()
   // A known false positive, harmless since the note never blocks: an HKCU path that is only searched for.
@@ -279,7 +319,7 @@ test('HKCU reads, HKCU\\Environment, HKLM, Explorer hand-offs, and heredoc bodie
 test('a job detached with & or nohup is refused', () => {
   for (const c of [
     './gradlew.bat assemble > log 2>&1 &',
-    'cd x && (claude -p < p.md > r.md; echo rc=$?) &\necho launched',
+    'cd x && (claude 2 -p < p.md > r.md; echo rc=$?) &\necho launched',
     'nohup ./gradlew.bat build > log 2>&1 &',
     'A=1 nohup python job.py',
     'sleep 60 & # watcher',
@@ -299,4 +339,148 @@ test('&&, redirects, quoted &, and a later wait pass', () => {
     "cat <<'EOF'\nrun &\nEOF",
   ])
     expect(detachedJobReason(c)).toBeUndefined()
+})
+
+test('rxReason refuses an unquoted or early-ending rx heredoc', () => {
+  expect(rxReason('rx windows-host <<RX\nGet-Item $env:TEMP\nRX')).toContain('Quote the rx heredoc')
+  expect(rxReason('rx linux-host -C /tmp --keep-going <<EOF\necho $HOME\nEOF')).toContain('Quote the rx heredoc')
+  expect(rxReason("rx windows-host <<'RX'\nGet-Item $env:TEMP\nRX")).toBeUndefined()
+  expect(rxReason("rx linux-host -C /tmp <<'RX' > log 2>&1\necho $HOME\nRX")).toBeUndefined()
+  expect(rxReason("rx linux-host <<'RX'\necho a\nRX\necho b\nRX")).toContain('ends the rx heredoc early')
+  expect(rxReason('rx linux-host -- ls /tmp')).toBeUndefined()
+  expect(rxReason('cat <<EOF\nrx\nEOF')).toBeUndefined()
+  expect(rxReason('echo prefix <<EOF\nx\nEOF')).toBeUndefined()
+})
+
+test('review 2026-11-06: a mid-line & detaches too, comments and redirects pass', () => {
+  for (const c of ['server & sleep 2; curl x', 'ls & ls', 'setsid foo & disown', 'sleep 10&'])
+    expect(detachedJobReason(c)).toContain('run_in_background')
+  for (const c of ['cmd >&2', 'cmd 2>&1 | tail', 'cmd <&3', 'make # build & test', 'a & b\nwait'])
+    expect(detachedJobReason(c)).toBeUndefined()
+})
+
+test('operators inside multi-line quoted text pass; real ones outside it are still refused', () => {
+  for (const c of [
+    "bash build.sh windows-host '$env:TEMP = \"D:\\tmp\"\n& cargo build *> log.txt\n& { git status }'",
+    "pwsh -NoProfile -Command '\n& $exe install\nGet-Item x *> out.txt\n'",
+    'pwsh -Command "\n& \\"C:/x.exe\\" run\n"',
+    "echo $'it\\'s & fine'",
+    "# don't stop\nls",
+    'echo ${#arr[@]} && ls',
+  ])
+    expect(detachedJobReason(c)).toBeUndefined()
+  for (const c of ["echo 'a\nb' & sleep 1", "pwsh -c '\nx\n' &", "# it's a note\nserver &", 'echo "multi\nline" ; job &'])
+    expect(detachedJobReason(c)).toContain('run_in_background')
+  expect(rootFindReason("echo 'find /\n' && find / -name x")).toBeDefined()
+  expect(rootFindReason("rx windows-host 'find /\nx'")).toBeUndefined()
+})
+
+test("review 2026-11-06: the )\" closing a $(cat <<'EOF') commit message isn't a second line", () => {
+  expect(topLevelLines("git commit -m \"$(cat <<'EOF'\nsubject\n\nbody\nEOF\n)\"")).toBe(1)
+  expect(topLevelLines("git add a\ngit commit -m \"$(cat <<'EOF'\nx\nEOF\n)\"")).toBe(2)
+})
+
+test("a bare Start-Process notepad is refused, since Git's extensionless notepad script wins", () => {
+  for (const c of ['pwsh -NoProfile -Command "Start-Process notepad"', "saps 'notepad'", 'Start-Process -FilePath notepad -Wait'])
+    expect(bareNotepadReason(c)).toContain('notepad.exe')
+  for (const c of ["outside <<'PS'\nStart-Process notepad.exe\nPS", 'Start-Process (Join-Path $env:WINDIR System32\\notepad.exe)', 'Start-Process notepad++', 'Start-Process "C:\\Windows\\notepad.exe"'])
+    expect(bareNotepadReason(c)).toBeUndefined()
+})
+
+test('find from the root or a whole drive is refused', () => {
+  for (const c of ['find / -name x', 'find /c/ -name x', 'ls; find /d -type f', '/usr/bin/find -L / -name x', 'x=$(find / -name y)'])
+    expect(rootFindReason(c)).toContain('ff -m')
+  for (const c of ['find . -name x', 'find /c/Users/example/dev -name x', 'wsl -e find / -name x', 'git log --grep "find /"', "cat <<'E'\nfind /\nE"])
+    expect(rootFindReason(c)).toBeUndefined()
+})
+
+test('recycleDialogsReason refuses VB deletes that can skip the Recycle Bin', () => {
+  expect(recycleDialogsReason(`pwsh -Command '[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, "OnlyErrorDialogs", "SendToRecycleBin")'`)).toContain('Recycle Bin')
+  expect(recycleDialogsReason("outside <<'PS'\n[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($f, 'OnlyErrorDialogs', 'SendToRecycleBin')\nPS")).toBeDefined()
+  expect(recycleDialogsReason('[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, 2)')).toBeDefined()
+  expect(recycleDialogsReason('rg -n "VB `DeleteDirectory` with `OnlyErrorDialogs`" docs/')).toBeUndefined()
+  expect(recycleDialogsReason("(New-Object -ComObject Shell.Application).Namespace(10).MoveHere('C:\\x')")).toBeUndefined()
+})
+
+test('the PowerShell dollar refusal targets only its own variables and assignments', () => {
+  for (const variable of ['$_', '$env:TEMP', '$null', '$true', '$false', '$PSItem', '$LASTEXITCODE', '$args', '$Error', '$PSScriptRoot', '$eRrOr']) {
+    expect(hasExpandedPwshDollar(`pwsh -c "Write-Output ${variable}"`)).toBe(true)
+    expect(hasExpandedPwshDollar(`pwsh -c "Write-Output \\${variable}"`)).toBe(false)
+  }
+  expect(hasExpandedPwshDollar('pwsh -c "$thing = 1; Write-Output $THING"')).toBe(true)
+  expect(hasExpandedPwshDollar('rg \'foo; pwsh -Command "$null"\' notes.md')).toBe(false)
+  for (const command of ['pwsh -c "echo $HOME ${X} $(date) $ordinary"', 'echo \'pwsh -Command "echo $null"\'', 'pwsh -c "echo $nullish $envName"'])
+    expect(hasExpandedPwshDollar(command)).toBe(false)
+})
+
+test('guards ignore quoted mentions and data heredocs, while shell heredocs execute', () => {
+  const samples = [
+    { text: 'nohup server &', check: detachedJobReason },
+    { text: 'find / -name x', check: rootFindReason },
+    { text: 'tail -f log', check: endlessFollow },
+  ]
+  for (const { text, check } of samples) {
+    expect(check(`echo '${text}'`)).toBeUndefined()
+    expect(check(`cat <<'DATA'\n${text}\nDATA`)).toBeUndefined()
+    expect(check(`bash <<'SCRIPT'\n${text}\nSCRIPT`)).toBeDefined()
+  }
+  expect(rootFindReason('echo "$(find / -name real)"')).toBeDefined()
+  expect(detachedJobReason('echo "$(server &)"')).toBeDefined()
+})
+
+test('Notepad and Recycle Bin checks see executable heredocs, without matching quoted prose', () => {
+  const recycle = '[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, "OnlyErrorDialogs", "SendToRecycleBin")'
+  for (const consumer of ['outside', 'rx windows-host', 'pwsh -Command -', 'cat | pwsh -Command -']) {
+    expect(bareNotepadReason(`${consumer} <<'PS'\nStart-Process notepad\nPS`)).toBeDefined()
+    expect(recycleDialogsReason(`${consumer} <<'PS'\n${recycle}\nPS`)).toBeDefined()
+  }
+  expect(bareNotepadReason("cat > x.ps1 <<'PS'\nStart-Process notepad\nPS")).toBeUndefined()
+  expect(recycleDialogsReason(`cat > x.ps1 <<'PS'\n${recycle}\nPS`)).toBeUndefined()
+  expect(bareNotepadReason("echo 'Start-Process notepad'")).toBeUndefined()
+  expect(recycleDialogsReason(`echo '${recycle}'`)).toBeUndefined()
+  expect(bareNotepadReason("pwsh -Command '\nStart-Process notepad\n'")).toBeDefined()
+  expect(recycleDialogsReason(`pwsh -Command '\n${recycle}\n'`)).toBeDefined()
+})
+
+test('the rewrite note uses actual Python and Node inputs, including multiple heredocs', () => {
+  const rewrite = "open('x','w').write(open('x').read().replace('a','b'))"
+  expect(scriptEditNote(`cat <<'DATA' && python <<'PY'\nexample\nDATA\n${rewrite}\nPY`)).toBeDefined()
+  expect(scriptEditNote(`echo "python -c ${rewrite}"`)).toBeUndefined()
+  expect(scriptEditNote(`echo "${rewrite}" && python -c 'print(1)'`)).toBeUndefined()
+})
+
+test('malformed paired heredocs explain Bash body order for rx and edits', () => {
+  expect(rxReason("edits <<'EDITS' && rx linux-host <<'RX'\necho remote\nRX\n=== file\nEDITS")).toBe(
+    'This line opens two heredocs (EDITS, then RX), and Bash reads their bodies in that order: the EDITS text first, ended by EDITS, then the next, ended by RX. Put the bodies in that order, or run rx as its own command.',
+  )
+  expect(editsReason("rx linux-host <<'RX' && edits <<'EDITS'\n=== file\nEDITS\necho remote\nRX")).toBe(
+    'This line opens two heredocs (RX, then EDITS), and Bash reads their bodies in that order: the RX text first, ended by RX, then the next, ended by EDITS. Put the bodies in that order, or run edits as its own command.',
+  )
+  expect(rxReason("edits <<'EDITS' && rx linux-host <<'RX'\n=== file\nEDITS\necho remote\nRX")).toBeUndefined()
+})
+
+test('a foreground sleep of 25 s or more is refused, as Claude Code itself would', () => {
+  for (const c of ['sleep 30', 'sleep 25; tail -5 log', 'sleep 60 && cat out.txt', 'sleep 45.5\ncat x']) {
+    expect(longSleepReason(c)).toContain('Blocked: sleep')
+  }
+  for (const c of ['sleep 20; tail log', 'sleep 2', 'cd x && sleep 30', 'until grep -q done log; do sleep 30; done', 'echo sleep 30', 'sleep 30s']) {
+    expect(longSleepReason(c)).toBeUndefined()
+  }
+})
+
+test('a foreground call that clearly runs past 2 minutes is refused, and a quick one never is', () => {
+  const slowSuite =
+    'cd ~/Documents/example-project/src/widgets/tests && timeout 900 python -m unittest discover -s . -p "test_*.py" 2>&1 | tail -15; cd .. && ls tools'
+  for (const c of [slowSuite, 'timeout 300 curl -s x', 'FOO=1 timeout -k 5 3m make', 'timeout --signal=KILL 1h ./run.sh',
+    'codex exec -C ~/dev/x - < p.md > log 2>&1',
+    'cd app && ./gradlew assembleDebug', 'gradlew.bat installDebug', 'cargo build --release']) {
+    expect(longForegroundReason(c)).toContain('Blocked: this foreground call')
+  }
+  expect(longForegroundReason('git status', 180000)).toContain('its timeout is 180000 ms')
+  for (const c of ['timeout 60 pytest', 'timeout 120 codex exec - < p.md', 'timeout 2m make', 'python -m unittest discover -s tests',
+    'codex exec - < p.md > log 2>&1 & echo started', 'echo "timeout 900 x"', 'codex --help', 'cargo build', './gradlew tasks',
+    'rg -n "timeout 900" src', 'git log --oneline -5']) {
+    expect(longForegroundReason(c)).toBeUndefined()
+  }
+  expect(longForegroundReason('make', 120000)).toBeUndefined()
 })

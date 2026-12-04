@@ -1,7 +1,7 @@
 {
   "name": "repo-peers",
-  "version": "0.3.0",
-  "description": "Tells Claude when other Claude chats are working in the same repo, and which files they edit, so it can message them before work collides.",
+  "version": "0.4.0",
+  "description": "Records shared-checkout activity for bash-fixes to protect other Claude chats' uncommitted edits.",
   "author": {
     "name": "dante32683"
   }

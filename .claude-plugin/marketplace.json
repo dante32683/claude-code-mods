@@ -3,42 +3,42 @@
   "owner": {
     "name": "dante32683"
   },
-  "description": "Claude Code mods: animated subagent crabs, a usage pane, better compaction, and more.",
+  "description": "Claude Code mods for background activity, plan usage, compaction, and Bash.",
   "plugins": [
     {
       "name": "agent-crabs",
-      "description": "Above the prompt, one animated pixel Clawd per running subagent, acting out what it is doing now.",
-      "version": "0.5.6",
+      "description": "Above the prompt, animated Clawd for subagents and background Claude runs, plus a Codex mark for background Codex runs.",
+      "version": "0.6.1",
       "source": "./agent-crabs"
     },
     {
       "name": "usage-context",
-      "description": "5-hour and weekly plan usage with burn rate above the prompt, plus a pane (terminal and Desktop) with token and cost stats from a per-account log and where the context window is going.",
-      "version": "0.2.1",
+      "description": "5-hour and weekly plan usage, burn rate, and a context meter above the prompt, with a Details pane and text output via /burn.",
+      "version": "0.3.0",
       "source": "./usage-context"
     },
     {
       "name": "compact-plus",
-      "description": "Better compaction: a searchable history file, handoff-style summary instructions, your messages kept word for word, fresh instruction files, and compaction at turn end while you read.",
-      "version": "0.1.0",
+      "description": "Better compaction with searchable history, handoff-style summary instructions, verbatim user messages, and fresh instruction files.",
+      "version": "0.2.0",
       "source": "./compact-plus"
     },
     {
       "name": "repo-peers",
-      "description": "Tells Claude when other Claude chats are working in the same repo, and which files they edit, so it can message them before work collides.",
-      "version": "0.3.0",
+      "description": "Records shared-checkout activity for bash-fixes to protect other Claude chats' uncommitted edits.",
+      "version": "0.4.0",
       "source": "./repo-peers"
     },
     {
       "name": "aside",
       "description": "/aside <task>: a background worker (Haiku; \"opus:\" for Opus) does a side task with tools while the chat goes on; its answer opens in a pane with Send to chat.",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "source": "./aside"
     },
     {
       "name": "bash-fixes",
-      "description": "Fixes for Claude's Bash tool on Windows Git Bash: long commands run from a temp script, rg, gh api and adb keep arguments that start with / (so do powercfg, schtasks, and other Windows tools), a bare rg doesn't wait on stdin, a no-op sed -i fails, rm targets that start with a variable get the ${VAR:?} guard, a double-quoted pwsh -Command body with $ is refused, pipefail and errexit stop a git write after a failed step, git commands that can throw away another chat's uncommitted work are refused where repo-peers sees one, endless tail -f watches, jobs detached with & or nohup, and inline file-rewrite scripts are refused, and `edits` makes all-or-nothing text edits that keep line endings.",
-      "version": "0.7.0",
+      "description": "Windows Git Bash fixes for argument conversion, stdin, long commands, and fail-fast Git writes, with shared-checkout protection on Windows and POSIX hosts.",
+      "version": "0.9.0",
       "source": "./bash-fixes"
     }
   ]

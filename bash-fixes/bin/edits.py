@@ -17,6 +17,16 @@ to it ends the heredoc early and the shell runs the rest.
     +++ new
     EDITS
 
+In PowerShell, pipe a single-quoted here-string to `edits` instead:
+
+    @'
+    === path/to/file.md
+    --- old
+    exact old text
+    +++ new
+    replacement text
+    '@ | edits
+
 A range edit replaces whole lines between two anchors, so a long block never
 needs retyping:
 
@@ -63,6 +73,8 @@ that. An anchor may span several lines when one isn't unique. After
 writing, edits prints each range's new lines with two lines of
 context on each side (over eight new lines, only the first and last three).
 
+Paths may use `~` and environment variables (`=== $SCRATCH/notes.md`).
+
 Blocks. Marker lines start at column 0 and are exactly `=== <path>`,
 `--- old`, `--- old all`, `--- from`, `--- to`, `--- until` and `+++ new`
 (a bare `+++` or `--- new` also reads as `+++ new`, a common slip). A
@@ -79,6 +91,18 @@ indentation and trailing spaces) takes them and their line break. One
 backslash is dropped from any line starting with backslashes and then `---`,
 `+++` or `===`, so escape any such content line (`\\=== Title` is the text
 `=== Title`, `\\\\---` is `\\---`); other backslashes are kept.
+
+Separators. A bare `---` line (trailing spaces allowed) between blocks, a
+habit from diffs and Markdown, is dropped rather than matched: outside any
+block it is ignored, and at the end of a block (right before the next
+marker or the end of input) it is settled per block. At the end of an old
+block or an anchor it is a separator when the text with it isn't in the
+file. When it is, it is content if the new text ends with `---` too
+(Markdown front matter); otherwise the edit is refused as ambiguous. At the
+end of a new block it goes with the old text's `---` when both have one;
+otherwise it is dropped, with a note. A block that is only `---` means that
+line, and an escaped `\\---` is always content, so escape a literal `---`
+that ends a block.
 
 Files. Paths are relative to the current folder or absolute (C:/..., /c/...,
 ~/..., and other Git Bash paths through cygpath); symlinks and junctions are
@@ -138,6 +162,9 @@ class Text(NamedTuple):
     line: int = 0  # input line of its `--- old`
     eof: bool = False  # old ends with blank lines: a real blank line there, or the end of the file
     tail: int = 0  # how many blank lines end the old text
+    sep: bool = False  # old ends with a bare `---` line that may be a separator (settle_separators)
+    dropped: int = 0  # input line of a bare `---` after the new text, read as a separator
+    new_sep: bool = False  # new ends with a bare `---` too, settled the same way as old's
 
 
 class Range(NamedTuple):
@@ -151,10 +178,20 @@ class Range(NamedTuple):
     new: str
     line: int = 0  # input line of its `--- from`
     end_line: int = 0  # input line of its `--- to` or `--- until`
+    start_sep: bool = False  # start ends with a bare `---` line that may be a separator
+    end_sep: bool = False  # end ends with a bare `---` line that may be a separator
+    dropped: int = 0  # input line of a bare `---` after the new text, read as a separator
+    new_sep: bool = False  # new ends with a bare `---` too, settled the same way as end's
 
 
 def is_marker(line):
     return line in MARKERS or (line.startswith("=== ") and bool(line[4:].strip()))
+
+
+def is_separator(line):
+    """A bare `---` (trailing spaces allowed) that models put between blocks
+    out of habit, as in a diff or Markdown. An escaped `\\---` is never one."""
+    return line.rstrip() == "---"
 
 
 def unescape(line):
@@ -173,12 +210,16 @@ def parse(text):
     field = None  # which part of it the block fills
     file_line = 0  # input line of the last `=== <path>`
     block_start = 0  # input line where the current block begins
+    block_sep = False  # the block's last line so far is a bare, unescaped `---`
 
     def close_block():
         nonlocal block
         if block is not None:
             edit[field] = block
             edit[field + "@"] = block_start
+            # A trailing `---` is a possible separator only beside other content:
+            # a block that is just `---` means that line.
+            edit[field + "#"] = block_sep and any(line.strip() for line in block[:-1])
         block = None
 
     def check(lines, what, where, start, end=True):
@@ -202,7 +243,19 @@ def parse(text):
                 if not any(line.strip() for line in edit.get(field, []) if field != "new"):
                     msg += f"; if line {edit['line']} is content, start it with a backslash"
                 raise InputError(msg)
-            new_lines = edit["new"] if any(line.strip() for line in edit["new"]) else []
+            new_lines = edit["new"]
+            replaced = edit["end"] if edit["range"] else edit["old"]
+            dropped, new_sep = 0, False
+            if edit["new#"]:
+                if replaced[-1].rstrip() == "---":
+                    # Old text and new text both end in `---`: both are content (Markdown
+                    # front matter) or both separators, as the file shows for the old text.
+                    new_sep = edit["end#" if edit["range"] else "old#"]
+                else:
+                    # A `---` ending the new text right before the next edit is a separator.
+                    dropped = edit["new@"] + len(new_lines) - 1
+                    new_lines = new_lines[:-1]
+            new_lines = new_lines if any(line.strip() for line in new_lines) else []
             if edit["range"] and edit.get("until"):
                 # The separator above the `until` line is kept, so trailing blank lines here add nothing.
                 while new_lines and not new_lines[-1].strip():
@@ -221,7 +274,8 @@ def parse(text):
                 check(edit["from"], "`--- from`", where, edit["from@"])
                 check(edit["end"], "`--- until`" if edit["until"] else "`--- to`", where, edit["end@"])
                 files[-1][1].append(Range("\n".join(edit["from"]), "\n".join(edit["end"]), edit["until"], new,
-                                          edit["line"], edit["end@"] - 1))
+                                          edit["line"], edit["end@"] - 1, edit["from#"], edit["end#"], dropped,
+                                          new_sep))
             else:
                 # Blank lines ending an old block can only be meant to reach the end of the file.
                 old_lines = edit["old"]
@@ -233,7 +287,7 @@ def parse(text):
                     tail_blanks.append(f"input line {edit['old@'] + body} (end of the `--- old` block; fine only"
                                        " where the blank lines run to the end of the file)")
                 files[-1][1].append(Text("\n".join(old_lines[:body] or old_lines), new, edit["all"], edit["line"],
-                                         0 < body < len(old_lines), old_tail))
+                                         0 < body < len(old_lines), old_tail, edit["old#"], dropped, new_sep))
         edit = None
 
     text = text.lstrip("\ufeff")
@@ -281,25 +335,28 @@ def parse(text):
             else:
                 edit = {"range": False, "all": line.endswith(" all"), "line": n}
                 field = "old"
-            block, block_start = [], n + 1
+            block, block_start, block_sep = [], n + 1, False
         elif line in ("--- to", "--- until"):
             if edit is None or not edit["range"] or field != "from":
                 raise InputError(f"line {n}: `{line}` without a `--- from` before it")
             close_block()
             edit["until"] = line == "--- until"
-            field, block, block_start = "end", [], n + 1
+            field, block, block_start, block_sep = "end", [], n + 1, False
         elif line == "+++ new":
             if field == "from":
                 raise InputError(f"line {n}: `+++ new` after `--- from` needs a `--- to` or `--- until` first")
             if edit is None or field not in ("old", "end"):
                 raise InputError(f"line {n}: `+++ new` without a `--- old` or a range before it")
             close_block()
-            field, block, block_start = "new", [], n + 1
+            field, block, block_start, block_sep = "new", [], n + 1, False
         elif block is not None:
+            block_sep = is_separator(line)
             plain = unescape(line)
             if plain != line and field != "new":
                 edit["escaped"] = True
             block.append(plain)
+        elif is_separator(line):
+            continue  # a separator outside any block (before the first edit) means nothing
         elif line.strip():
             if files and not files[-1][1] and edit is None:
                 msg = (f"line {n}: {line[:60]!r} comes before any `--- old`; put `--- old` (or `--- from`) on"
@@ -330,6 +387,13 @@ def parse(text):
 
 def no_edits(path, line):
     return f"line {line}: `=== {path}` has no edits under it; if it's content, start it with a backslash"
+
+
+def expand_path(path):
+    """`~` and environment variables in a `=== <path>` line, so `=== $SCRATCH/notes.md`
+    works: the quoted heredoc passes `$SCRATCH` through unexpanded, and models
+    write it that way (2026-11-15). Unknown variables stay as written."""
+    return os.path.expandvars(os.path.expanduser(path))
 
 
 def native_path(path):
@@ -581,6 +645,38 @@ def positions(text, old):
             found.append(i)
         i = text.find(old, i + 1)
     return found
+
+
+def settle_separators(text, edit):
+    """Return (edit, None) with each possible separator settled against the
+    file, or (edit, problem). A bare `---` ending an old block or an anchor is
+    a separator when the text with it isn't in the file, so dropping it can't
+    change an edit that matches; a bare `---` ending the new text as well goes
+    with it. When the text with it is in the file, it is content if the new
+    text ends with `---` too (Markdown front matter); otherwise either reading
+    could be meant, so the edit is refused."""
+    if isinstance(edit, Text):
+        parts = [("old", "sep", "`--- old`", edit.line)]
+    else:
+        parts = [("start", "start_sep", "`--- from`", edit.line),
+                 ("end", "end_sep", "`--- until`" if edit.until else "`--- to`", edit.end_line)]
+    for name, flag, what, marker_line in parts:
+        if not getattr(edit, flag):
+            continue
+        value = getattr(edit, name)
+        paired = edit.new_sep and name != "start"
+        if positions(text, value):
+            if paired:
+                edit = edit._replace(**{flag: False, "new_sep": False})
+                continue
+            dash = marker_line + 1 + value.count("\n")
+            return edit, (f"input line {dash}: the `---` ending the {what} text is in the file right after"
+                          " that text, so it may be content or a separator between blocks; write it as"
+                          " `\\---` if it's content, or delete the line if it isn't")
+        edit = edit._replace(**{name: value.rsplit("\n", 1)[0], flag: False})
+        if paired:
+            edit = edit._replace(new=edit.new.rsplit("\n", 1)[0], new_sep=False)
+    return edit, None
 
 
 def is_word(c):
@@ -1157,7 +1253,7 @@ def is_kept(path):
 def apply_all(stdin_text, out, err):
     try:
         files = parse(stdin_text)
-        located = [(shown, os.path.realpath(os.path.abspath(native_path(os.path.expanduser(shown)))), edits)
+        located = [(shown, os.path.realpath(os.path.abspath(native_path(expand_path(shown)))), edits)
                    for shown, edits in files]
     except InputError as e:
         print(f"edits: nothing written: {e}", file=err)
@@ -1177,7 +1273,7 @@ def apply_all(stdin_text, out, err):
             print(f"edits: {shown}: is a folder", file=err)
             return 2
         if not os.path.isfile(job["path"]):
-            where = "" if os.path.isabs(native_path(os.path.expanduser(shown))) else f" in {slash(os.getcwd())}"
+            where = "" if os.path.isabs(native_path(expand_path(shown))) else f" in {slash(os.getcwd())}"
             print(f"edits: nothing written: {shown}: no such file{where} (edits never create files); if"
                   f" `=== {shown}` is content, start it with a backslash", file=err)
             return 2
@@ -1197,6 +1293,14 @@ def apply_all(stdin_text, out, err):
         text = job["text"]
         job["replaced"], job["echo"], job["all_at"], job["merged_at"] = 0, {}, -1, -1
         for k, edit in enumerate(job["edits"]):
+            edit, problem = settle_separators(text, edit)
+            if problem:
+                failures.append(f"  {job['shown']}, {problem}")
+                continue
+            job["edits"][k] = edit
+            if edit.dropped:
+                warnings.append(f"edits: note: {job['shown']}, input line {edit.dropped}: read the bare `---` after"
+                                " the new text as a separator, not content; write `\\---` if the new text ends with it")
             if isinstance(edit, Range):
                 where = f"  {job['shown']}, `--- from` on input line {edit.line}"
                 result, info, region, note = apply_range(text, edit)
@@ -1391,7 +1495,7 @@ def main():
         # A path that was wrong for the first folder stays wrong on every retry; when it
         # names a file in the shell's folder instead, say how to run the input there.
         if os.path.normcase(here) != os.path.normcase(os.getcwd()):
-            names = [native_path(os.path.expanduser(p.strip())) for p in re.findall(r"^=== (.+)$", text, re.M)]
+            names = [native_path(expand_path(p.strip())) for p in re.findall(r"^=== (.+)$", text, re.M)]
             moved = [p for p in names if not os.path.isabs(p) and not os.path.exists(p) and os.path.isfile(os.path.join(here, p))]
             if moved:
                 print(f"edits: nothing written: {slash(moved[0])} isn't in {slash(folder)}, the folder --retry runs in"

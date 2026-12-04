@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# publish on PATH (the plugin's bin folder), for scripts and shells without
+# hooks/guards.sh (an isolation-worktree subagent's); Claude's other commands run
+# publish.py through the guards.sh function. Usage: publish.py (publish --help).
+# No $(...) unless linked: each subshell costs ~45 ms on Git Bash.
+here=${BASH_SOURCE[0]}
+[[ -L $here ]] && here=$(readlink -f -- "$here") # Linux links tools into ~/.local/bin
+[[ $here == */* ]] || here=./$here
+exec python "${here%/*}/publish.py" "$@"

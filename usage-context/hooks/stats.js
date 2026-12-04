@@ -1,33 +1,37 @@
-// usage-context stats: raw token use over time and what share of the weekly
-// limit one 5-hour window is. Pure helpers plus the store layout; register.js
-// wires them to the engine and draws them.
+// usage-context hour log and activity profile: the per-hour token log that
+// shows which hours of the day you typically use Claude, and the active-hours
+// clock the forecast runs on (hours he usually sleeps count for almost
+// nothing). Pure helpers plus the store layout; register.js wires them to the
+// engine. The Usage stats view (totals, weekly-share and per-percent figures,
+// last 7 days) was removed 2026-11-15; this log stays because the forecast
+// needs it.
 //
 // Store layout (the plugin store is one JSON file shared by every session and
 // every account, so every key names the account):
 //   tok:<account>:<session id>  this session's hours, written only by it:
 //                               { last, usdSeen, h: { <hour>: Bucket } }
 //   toks:<account>              hours of sessions that ended, merged: { <hour>: Bucket }
-//   win:<account>               one record per finished 5-hour window (see harvest)
 //   merge                       { by, at }: which session is merging right now
 // Bucket: { usd, m: { <model>: [input, output, cacheRead, cacheWrite, requests] } }
-// <hour> is Math.floor(ms / HOUR).
+// <hour> is Math.floor(ms / HOUR). The activity profile counts an hour as used
+// when its API-priced dollars (usd) reach PROFILE_MIN_USD, which is why the
+// log keeps dollars.
 
 export const HOUR = 3_600_000
 export const DAY = 24 * HOUR
 // How long the token hours and window records are kept.
 export const KEEP_HOURS_MS = 35 * DAY
-export const KEEP_WINDOWS = 400
 // A session's hours are merged once it has been quiet this long.
 export const MERGE_AFTER_MS = 6 * HOUR
-// A 5-hour window counts toward the weekly-share estimate only when it moved
-// this many points, so one-point rounding of the weekly figure matters less.
-export const MIN_SHARE_POINTS = 10
-// How many recent windows the share and per-percent figures average over.
-export const SHARE_WINDOWS = 30
+// The activity profile (activityProfile): how many days of use it needs before
+// it counts, the API-priced dollars that make an hour count as used (so a small
+// background job doesn't), and the least any hour of the day can weigh.
+export const PROFILE_MIN_DAYS = 7
+export const PROFILE_MIN_USD = 0.5
+export const PROFILE_FLOOR = 0.05
 
 export const TOK_PREFIX = 'tok:'
 export const MERGED_PREFIX = 'toks:'
-export const WIN_PREFIX = 'win:'
 export const MERGE_KEY = 'merge'
 
 // "claude-opus-5-5-20261001" -> "opus-5-5".
@@ -80,130 +84,46 @@ export function pruneHours(hours, cutoffMs) {
   for (const hour of Object.keys(hours)) if (Number(hour) < keep) delete hours[hour]
   return hours
 }
+const localMs = (ms) => ms - new Date(ms).getTimezoneOffset() * 60_000
 
-export function emptyTotals() {
-  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, requests: 0, usd: 0, models: {} }
-}
-
-// Totals over [fromMs, toMs) from several hour maps. An hour the range only
-// partly covers counts in proportion; the current hour's span ends at `nowMs`,
-// since its bucket holds only what has happened so far.
-export function sumRange(maps, fromMs, toMs, nowMs) {
-  const t = emptyTotals()
-  // A range that runs to now takes the current hour whole.
-  if (toMs >= nowMs) toMs = Infinity
+// How active each local hour of the day usually is, from 0 to 1: the number of
+// days it saw real use, smoothed with its neighbours and capped at the busier
+// hours' typical count, so the quiet hours stand out and one heavy day doesn't
+// matter. Every account's hours count, since one person's sleep covers both.
+// Null until there are PROFILE_MIN_DAYS days of use.
+export function activityProfile(maps) {
+  const usd = new Map()
   for (const hours of maps) {
-    for (const [key, b] of Object.entries(hours)) {
-      const start = Number(key) * HOUR
-      const end = Math.min(start + HOUR, Math.max(nowMs, start + 1))
-      const overlap = Math.min(end, toMs) - Math.max(start, fromMs)
-      if (overlap <= 0) continue
-      const f = Math.min(1, overlap / (end - start))
-      t.usd += (b.usd || 0) * f
-      for (const [name, row] of Object.entries(b.m || {})) {
-        t.input += row[0] * f
-        t.output += row[1] * f
-        t.cacheRead += row[2] * f
-        t.cacheWrite += row[3] * f
-        t.requests += row[4] * f
-        t.models[name] = (t.models[name] ?? 0) + (row[0] + row[1] + row[2] + row[3]) * f
-      }
-    }
+    for (const [key, b] of Object.entries(hours)) usd.set(key, (usd.get(key) ?? 0) + (b.usd || 0))
   }
-  return t
-}
-
-export function totalTokens(t) {
-  return t.input + t.output + t.cacheRead + t.cacheWrite
-}
-
-// The value a step function of samples [[timeMs, percent], ...] (oldest first)
-// holds at `atMs`: the latest sample at or before it, or null before the first.
-export function valueAt(list, atMs) {
-  let value = null
-  for (const [t, p] of list) {
-    if (t > atMs) break
-    value = p
+  const days = new Set()
+  const counts = new Array(24).fill(0)
+  for (const [key, spent] of usd) {
+    const local = localMs(Number(key) * HOUR)
+    days.add(Math.floor(local / DAY))
+    if (spent >= PROFILE_MIN_USD) counts[Math.floor(local / HOUR) % 24]++
   }
-  return value
+  if (days.size < PROFILE_MIN_DAYS) return null
+  const smooth = counts.map((c, i) => (counts[(i + 23) % 24] + 2 * c + counts[(i + 1) % 24]) / 4)
+  const sorted = [...smooth].sort((a, b) => a - b)
+  const busy = (sorted[17] + sorted[18]) / 2
+  if (busy <= 0) return null
+  return smooth.map((x) => Math.max(PROFILE_FLOOR, Math.min(1, x / busy)))
 }
 
-// Samples since the figure last dropped (a reset or a plan change).
-export function sinceDrop(list) {
-  let start = 0
-  for (let i = 1; i < list.length; i++) if (list[i][1] < list[i - 1][1] - 2) start = i
-  return start === 0 ? list : list.slice(start)
-}
+export const wallClock = (ms) => ms / HOUR
 
-// One record for a 5-hour window from its samples and the weekly samples:
-// how far the 5-hour figure moved between its first and last sample (d5), how
-// far the weekly figure moved over the same span (dw), and the figure it ended
-// at (p). Null when the weekly figure is missing at either end, or the week
-// reset in between.
-//   five: [[timeMs, percent], ...] of the 5-hour window
-//   weeks: [{ resetsAtMs, list }] of the weekly windows
-export function windowRecord(resetHour, five, weeks) {
-  const list = sinceDrop(five)
-  if (list.length < 2) return null
-  const [t0, p0] = list[0]
-  const [t1, p1] = list[list.length - 1]
-  const week = weeks.find((w) => t0 >= w.resetsAtMs - 7 * DAY && t1 <= w.resetsAtMs)
-  if (!week) return null
-  const w0 = valueAt(week.list, t0)
-  const w1 = valueAt(week.list, t1)
-  if (w0 === null || w1 === null || w1 < w0) return null
-  return { r: resetHour, p: p1, d5: p1 - p0, dw: w1 - w0 }
-}
-
-// The share of the weekly limit one full 5-hour window is, in percent, from
-// the window records: summed weekly movement over summed 5-hour movement, so
-// busy windows count for more than quiet ones. Null without enough data.
-export function weeklyShare(records) {
-  const used = records.filter((r) => r.d5 >= MIN_SHARE_POINTS).slice(-SHARE_WINDOWS)
-  const d5 = used.reduce((a, r) => a + r.d5, 0)
-  const dw = used.reduce((a, r) => a + r.dw, 0)
-  if (used.length === 0 || d5 <= 0) return null
-  return { percent: (100 * dw) / d5, windows: used.length }
-}
-
-// Tokens and dollars per point of the 5-hour limit, from finished windows
-// that logged their tokens and moved at least MIN_SHARE_POINTS.
-export function perPoint(records) {
-  const used = records.filter((r) => r.p >= MIN_SHARE_POINTS && r.tokens > 0).slice(-SHARE_WINDOWS)
-  const points = used.reduce((a, r) => a + r.p, 0)
-  if (used.length === 0 || points <= 0) return null
-  return {
-    tokens: used.reduce((a, r) => a + r.tokens, 0) / points,
-    usd: used.reduce((a, r) => a + (r.usd || 0), 0) / points,
-    windows: used.length,
+// A clock that runs only as fast as `profile` says: an active hour passes as
+// one hour, a sleeping hour as almost none. Without a profile it is the wall clock.
+export function activeClock(profile) {
+  if (!profile) return wallClock
+  const start = [0]
+  for (let i = 0; i < 24; i++) start.push(start[i] + profile[i])
+  return (ms) => {
+    const hours = localMs(ms) / HOUR
+    const day = Math.floor(hours / 24)
+    const inDay = hours - day * 24
+    const i = Math.min(23, Math.floor(inDay))
+    return day * start[24] + start[i] + (inDay - i) * profile[i]
   }
-}
-
-// Average end figure of finished windows seen in the last `days`.
-export function averageEnd(records, nowMs, days = 30) {
-  const since = (nowMs - days * DAY) / HOUR
-  const used = records.filter((r) => r.r >= since)
-  if (used.length === 0) return null
-  return { percent: used.reduce((a, r) => a + r.p, 0) / used.length, windows: used.length }
-}
-
-// Per-day totals for the last `count` local days, newest first. `dayStart`
-// gives a time's local midnight (the module reads the zone from Date).
-export function dailyTotals(maps, nowMs, count, dayStart) {
-  const rows = []
-  let end = nowMs
-  let start = dayStart(nowMs)
-  for (let i = 0; i < count; i++) {
-    rows.push({ start, totals: sumRange(maps, start, end, nowMs) })
-    end = start
-    start = dayStart(start - 1)
-  }
-  return rows
-}
-
-// Local midnight before `ms`.
-export function localDayStart(ms) {
-  const d = new Date(ms)
-  d.setHours(0, 0, 0, 0)
-  return d.getTime()
 }

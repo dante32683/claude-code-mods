@@ -20,7 +20,9 @@ const transcript = [
 
 // The engine beneath the plugin: env, ids, clock, files, and a core compaction
 // that keeps the last user and assistant messages verbatim.
-const norm = (p: unknown) => String(p).replace(/\\/g, '/')
+// The fixtures use Windows drive paths; off Windows the engine resolves "C:/x" against the
+// plugin folder, so drop everything before the drive letter.
+const norm = (p: unknown) => String(p).replace(/\\/g, '/').replace(/^.*?(?=[A-Za-z]:\/)/, '')
 
 type Seen = { instructions?: string; compactCalls: number; failWrite?: boolean; dirs?: string[] }
 
@@ -122,6 +124,29 @@ test('a compaction writes the history file, adds handoff instructions, and appen
   expect(again.message.content.length).toBe(1)
 })
 
+test('after a precompute, the automatic compaction that uses it adds no instructions, so Claude Code keeps the summary', async ($, on) => {
+  const files = new Map<string, string>()
+  const seen = { compactCalls: 0 } as Seen
+  engine(on, files, seen)
+  mock.session(on)
+
+  await $.session.compact({ messages: transcript, trigger: 'precompute' } as any)
+  expect(seen.instructions).toStartWith('Extra instructions from the compact-plus mod:')
+
+  // A manual /compact in between doesn't use the precomputed summary and leaves it ready.
+  await $.session.compact({ instructions: 'mine', messages: transcript, trigger: 'manual' } as any)
+  expect(seen.instructions).toStartWith('mine\n\nExtra instructions from the compact-plus mod:')
+
+  await $.session.compact({ messages: transcript, trigger: 'auto' } as any)
+  expect(seen.instructions).toBe(undefined)
+  const stored: any = await $.session.append(summaryRow() as any)
+  expect(stored.message.content.length).toBe(3) // verbatim messages and the history pointer still go
+
+  // The precompute was used: the next automatic compaction gets the instructions again.
+  await $.session.compact({ messages: transcript, trigger: 'auto' } as any)
+  expect(seen.instructions).toStartWith('Extra instructions from the compact-plus mod:')
+})
+
 test('a failed history write costs only the file: instructions and verbatim messages still go', async ($, on) => {
   const seen = { compactCalls: 0, failWrite: true } as { instructions?: string; compactCalls: number; failWrite?: boolean }
   engine(on, new Map(), seen)
@@ -153,39 +178,6 @@ test('prompt.context swaps a stale instruction file for the copy on disk, leavin
 
   const unchanged: any = await $.prompt.context({ blocks: [], instructionFiles: [instructionFiles[1]] } as any)
   expect(unchanged.instructionFiles[0]).toEqual(instructionFiles[1])
-})
-
-test('turn end compacts once when the context is near the threshold', async ($, on) => {
-  const seen = { compactCalls: 0 } as { instructions?: string; compactCalls: number }
-  const clock = engine(on, new Map(), seen)
-  let tokens = 200000
-  on('session.usage', ($: any, e: any) => ({
-    value: {
-      startedAt: NOW,
-      context: { tokens, window: 1000000, percent: 20, breakdown: e?.breakdown ? { autoCompactThreshold: 337000, isAutoCompactEnabled: true } : undefined },
-      rateLimits: {},
-      cost: { usd: 0 },
-    },
-  }))
-  on('turn.complete', ($: any, e: any) => ({ text: e.answer }))
-  const done = { turnId: 't', answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' }
-
-  await $.turn.complete(done as any)
-  await clock.advance(2000)
-  expect(seen.compactCalls).toBe(0)
-
-  // Past 90% of the threshold: one compaction, even if two turns end before it starts.
-  tokens = 310000
-  await $.turn.complete(done as any)
-  await $.turn.complete(done as any)
-  await clock.advance(2000)
-  expect(seen.compactCalls).toBe(1)
-
-  // A subagent's turn or an interrupted one never compacts.
-  await $.turn.complete({ ...done, agentId: 'a1' } as any)
-  await $.turn.complete({ ...done, reason: 'aborted', isAborted: true } as any)
-  await clock.advance(2000)
-  expect(seen.compactCalls).toBe(1)
 })
 
 test('the first compaction of a session deletes history folders idle for 30 days', async ($, on) => {

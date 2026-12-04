@@ -33,3 +33,9 @@ export function sourceCommand(path: string): string {
 export function errexitCommand(path: string): string {
   return `bash -e '${path}'`
 }
+
+// Programs launch slowly (~130 ms each) from a bash whose direct parent is
+// claude.exe, and at nested-bash speed (~60 ms) with any process in between, so
+// ~/.claude/settings.json points CLAUDE_CODE_GIT_BASH_PATH at Git's bin\bash.exe
+// launcher rather than usr\bin\bash.exe. That replaced a
+// per-command child-bash rewrite here.

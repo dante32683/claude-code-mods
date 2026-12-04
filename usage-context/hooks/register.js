@@ -6,23 +6,40 @@
 //
 // session.measure / turn.complete: take the plan windows (five_hour, seven_day)
 //   the last response reported and save a sample per window in $.store, so the
-//   recent rate survives restarts and parallel sessions. Refresh the context
-//   breakdown (the free local estimate, never the token-count requests).
+//   recent rate survives restarts and parallel sessions.
 // ui.render (Pane, AbovePrompt): draw them.
 //
-// When there is no live reading yet (or a response carried no rate-limit
-// headers), it shows the last one saved in statusline-limits.json, dimmed.
+// The context figures (tokens, the breakdown by category) come from
+// $.session.usage({ breakdown: 'summary' }), the engine's free local estimate
+// (never a token-count request; 'Exact count' asks the API on demand). They are
+// re-read at session start, after every main-loop model response (turn.step,
+// at most every CONTEXT_REFRESH_MS) and at each turn's end. They used to be
+// read only at session start and turn end, so during a long turn of tool calls
+// (and after a /compact) the dial showed the previous turn's number.
 //
-// turn.step: log each response's tokens (input, output, cache reads and
-//   writes) per hour and model; session.measure adds the API-priced cost. A
-//   Stats button at the right end of the band's first row opens the side pane,
-//   which shows the stats and the context breakdown as the extra view.
-//   Layout and estimates: stats.js.
-
-import * as st from './stats.js'
+// Under opencodex the proxy drops the rate-limit headers, so there is no live
+// reading; the status line script and this mod save the last live one in
+// ~/.claude/statusline-limits.json and this mod falls back to that, dimmed.
+//
+// turn.step / session.measure: log each response's tokens and the session's
+//   API-priced cost per hour (stats.js: store layout). Only the forecast reads
+//   it: it learns which hours you typically use Claude (from local logs after seven
+//   days), so inactive hours weigh less in the forecast. That cut
+//   the error on 5-hour windows running into sleep from 18.0 points to 14.3
+//   (2026-11-09, 164 readings). The Usage stats view (totals, weekly-share and
+//   per-percent figures, models, last 7 days) was removed 2026-11-15.
+//
+// Window records (`win:<account>` in the store: { r: reset hour, p: the 5-hour
+// figure the window ended at }, 400 kept) give the forecast its usual pace.
 
 const PANE = 'usage-context'
+import * as st from './stats.js'
+
 const HOUR = 3_600_000
+const WIN_PREFIX = 'win:'
+const KEEP_WINDOWS = 400
+// Context is re-read after a model response at most this often.
+const CONTEXT_REFRESH_MS = 10_000
 // The forecast (figures) in hours. tau: how far back the "now" rate looks, an
 // exponential average; burst: how long a burst at the "now" rate is expected
 // to last before use settles back to the usual pace; weight: how many hours of
@@ -33,6 +50,9 @@ const HOUR = 3_600_000
 // against the old two-point rate it halved the forecast's average change per
 // minute, cut its largest jump from 69 points to 10 and its colour flips from
 // 61 to 8, and missed the final figure by 9.8 points on average against 11.5.
+// All of these count active hours (activeClock), so sleep barely uses them up.
+// That cut the error on 5-hour windows running into sleep from 18.0 points to
+// 14.3 (2026-11-09, 164 readings), and the overshoot from +8.0 to -2.9.
 const WINDOWS = {
   five_hour: { label: '5h', length: 5 * HOUR, tau: 0.5, burst: 1, weight: 2, floor: 0.5, perHour: 1, unit: '/h' },
   seven_day: { label: 'wk', length: 7 * 24 * HOUR, tau: 12, burst: 24, weight: 24, floor: 24, perHour: 24, unit: '/day' },
@@ -62,18 +82,24 @@ let planName = null
 // Latest context figures: { tokens, window, percent, breakdown | null, isExact }.
 let context = null
 let isRefreshing = false
+// An exact count is under way, and why the last one failed (null when it didn't).
+let isCounting = false
+let countFailure = null
 // Which detail lists the pane has open.
 const open = { files: false, mcp: false, agents: false, skills: false }
 let isPaneOpen = false
 // True once the surface has drawn the pane.
 let isPanePlaced = false
-// The 30-second redraw, so a second session.start doesn't stack another.
+// Cancel the previous refresh if the session starts again.
 let timer = null
-// Whether the stats view shows the day list.
-let isDaysOpen = false
+// When the context was last re-read after a model response.
+let lastContextStepMs = 0
+// The clock the forecast runs on, from the hours of day the user is active.
+let clock = st.wallClock
 
-// Token log: this session's record, the merged hours and other sessions'
-// hours of this account, and the finished 5-hour windows.
+// Hour log: this session's record, the merged hours and other sessions' hours
+// of this account (stats.js), and the windows finished 5-hour windows ended
+// at: [{ r, p }], oldest first.
 let sessionId = null
 let mine = { last: 0, usdSeen: 0, h: {} }
 let merged = {}
@@ -139,8 +165,8 @@ function tail(path) {
 // under the highest figure so far are stale readings and add nothing. It
 // starts from `base` at the first sample, so a short history leans on the
 // usual pace instead of zero.
-function nowRate(saved, now, tau, base) {
-  const ago = (t) => Math.max(0, now - t) / HOUR
+function nowRate(saved, now, tau, base, time) {
+  const ago = (t) => Math.max(0, time(now) - time(t))
   let r = base * Math.exp(-ago(saved[0][0]) / tau)
   let top = saved[0][1]
   for (let i = 1; i < saved.length; i++) {
@@ -154,13 +180,15 @@ function nowRate(saved, now, tau, base) {
   return r
 }
 
-// The usual pace in %/h from this account's past windows, or null without
-// them: for the 5-hour window, the average end of the last 30 finished ones;
-// for the week, how far the last finished week got.
+// The usual pace in % per active hour from this account's past windows, or
+// null without them: for the 5-hour window, the average end of the last 30
+// finished ones; for the week, how far the last finished week got.
 function usualPace(kind, resetsAtMs) {
   if (kind === 'five_hour') {
-    const ends = records.slice(-30).map((r) => r.p)
-    return ends.length === 0 ? null : ends.reduce((a, b) => a + b, 0) / ends.length / 5
+    const ends = records.slice(-30)
+    if (ends.length === 0) return null
+    const active = ends.reduce((a, r) => a + clock(r.r * HOUR) - clock((r.r - 5) * HOUR), 0)
+    return ends.reduce((a, r) => a + r.p, 0) / active
   }
   const prefix = KEY_PREFIX + account + ':seven_day:'
   let last = null
@@ -169,7 +197,7 @@ function usualPace(kind, resetsAtMs) {
     const hour = Number(key.slice(prefix.length))
     if (hour * HOUR < resetsAtMs - 6 * 24 * HOUR && hour * HOUR < nowMs && (!last || hour > last.hour)) last = { hour, list }
   }
-  return last ? Math.max(...last.list.map((s) => s[1])) / (7 * 24) : null
+  return last ? Math.max(...last.list.map((s) => s[1])) / (clock(last.hour * HOUR) - clock((last.hour - 7 * 24) * HOUR)) : null
 }
 
 // The figures for one window, from its reading, its samples, the usual pace
@@ -178,34 +206,38 @@ function usualPace(kind, resetsAtMs) {
 // The forecast: use runs at the "now" rate (nowRate) at first and settles to
 // the usual pace over about `burst` hours, so a burst neither runs on to the
 // reset nor is forgotten at once. The usual pace is this window's average
-// pulled toward past windows' by `weight` hours of them.
+// pulled toward past windows' by `weight` hours of them. The forecast counts
+// active hours, so hours the user usually sleeps add almost nothing; the rates
+// the pane shows stay per real hour or day.
 function figures(reading, saved, now, usual) {
   const w = WINDOWS[reading.kind]
   const opened = reading.resetsAtMs - w.length
   const elapsed = Math.min(w.length, Math.max(0, now - opened)) / HOUR
   const remaining = Math.max(0, reading.resetsAtMs - now)
-  const hoursLeft = remaining / HOUR
   const own = reading.percent / Math.max(w.floor, elapsed)
-  const base = usual === null ? own : (reading.percent + usual * w.weight) / (elapsed + w.weight)
+  const activeElapsed = Math.max(0, clock(Math.min(now, reading.resetsAtMs)) - clock(opened))
+  const activeLeft = Math.max(0, clock(reading.resetsAtMs) - clock(now))
+  const activeOwn = reading.percent / Math.max(w.floor, activeElapsed)
+  const base = usual === null ? activeOwn : (reading.percent + usual * w.weight) / (activeElapsed + w.weight)
 
   saved = sinceDrop(saved)
-  const rate = saved.length > 0 ? nowRate(saved, now, w.tau, base) : base
+  const rate = saved.length > 0 ? nowRate(saved, now, w.tau, base, clock) : base
   // The "now" rate shows once the samples cover tau; before that, the average.
-  const recent = saved.length > 1 && now - saved[0][0] >= w.tau * HOUR ? rate * w.perHour : null
+  const recent = saved.length > 1 && now - saved[0][0] >= w.tau * HOUR ? nowRate(saved, now, w.tau, own, st.wallClock) * w.perHour : null
   const avg = own * w.perHour
 
-  // Points used in the next s hours.
+  // Points used in the next s active hours.
   const ahead = (s) => base * s + (rate - base) * w.burst * (1 - Math.exp(-s / w.burst))
-  const projected = reading.percent + Math.max(0, ahead(hoursLeft))
+  const projected = reading.percent + Math.max(0, ahead(activeLeft))
   const willFill = projected >= 100 && reading.percent < 100
   let hoursToFull = Infinity
   if (willFill) {
-    // The use rate stays positive, so `ahead` rises: bisect for the hour it reaches 100%.
+    // The use rate stays positive, so `ahead` rises: bisect for the real hour it reaches 100%.
     let lo = 0
-    let hi = hoursLeft
+    let hi = remaining / HOUR
     for (let i = 0; i < 40; i++) {
       const mid = (lo + hi) / 2
-      if (reading.percent + ahead(mid) >= 100) hi = mid
+      if (reading.percent + ahead(clock(now + mid * HOUR) - clock(now)) >= 100) hi = mid
       else lo = mid
     }
     hoursToFull = hi
@@ -243,20 +275,41 @@ function apportion(weights, width) {
   return cells
 }
 
-// Dollars: cents under 10, one decimal under 100.
-function usd(n) {
-  return '$' + (n < 10 ? n.toFixed(2) : n < 100 ? n.toFixed(1) : String(Math.round(n)))
+// One window's figures and the words every view shows for them: the rate notes
+// ("now 1.2%/h", "budget 16%/h") and where the window is headed.
+function windowView(r) {
+  const f = figures(r, samples.get(windowId(r.kind, r.resetsAtMs)) ?? [], nowMs, usualPace(r.kind, r.resetsAtMs))
+  // The average only until there is a recent rate, so the notes fit the pane.
+  const notes = [f.recent === null ? 'avg ' + rate(f.avg) + '%' + f.w.unit : 'now ' + rate(f.recent) + '%' + f.w.unit]
+  if (f.budget !== null && r.percent < 100) notes.push('budget ' + rate(f.budget) + '%' + f.w.unit)
+  const ending = f.willFill ? 'full in ' + span(f.hoursToFull * HOUR) : 'ends near ' + Math.min(100, Math.round(f.projected)) + '%'
+  return { f, notes, ending }
 }
 
-// The account's label: its CLAUDE_CONFIG_DIR folder name, none for the default.
-function accountName() {
-  return account === 'main' ? '' : account
+// "Thu 20:00": a reset time in the session's local time zone.
+function clockTime(ms) {
+  return new Intl.DateTimeFormat('en-US', { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(ms)).replace(',', '')
 }
 
-const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
-function dayLabel(ms) {
-  const d = new Date(ms)
-  return WEEKDAYS[d.getDay()] + ' ' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
+// The usage figures as plain text, for /burn: Remote Control (the app's and the
+// phone's) shows a command's output but not the band or the pane (11-30). One
+// line per window, then a verdict on whether to slow down.
+function burnText() {
+  if (readings.length === 0) return 'Plan usage: no reading yet; it comes with the first model response.'
+  const lines = ['Plan usage' + (planName ? ' (' + planName + ')' : '') + (readings[0].isCached ? ', last saved reading' : '')]
+  const filling = []
+  const close = []
+  for (const r of readings) {
+    const { f, notes, ending } = windowView(r)
+    const name = r.kind === 'five_hour' ? '5h' : 'Week'
+    lines.push(name + ': ' + Math.round(r.percent) + '% · ' + [...notes, ending].join(' · ') + ' · resets in ' + span(f.remaining) + ' (' + clockTime(r.resetsAtMs) + ')')
+    if (f.willFill) filling.push((r.kind === 'five_hour' ? 'the 5h window' : 'the week') + ' runs out in ' + span(f.hoursToFull * HOUR))
+    else if (f.projected >= 90 || r.percent >= 90) close.push((r.kind === 'five_hour' ? 'the 5h window' : 'the week') + ' ends near ' + Math.min(100, Math.round(f.projected)) + '%')
+  }
+  if (filling.length) lines.push('Slow down: at this pace ' + filling.join(' and ') + ', before it resets.')
+  else if (close.length) lines.push('Close: ' + close.join(' and ') + '.')
+  else lines.push('On pace: every window ends under 90%.')
+  return lines.join('\n')
 }
 
 // ---- drawing (take the element table, never `$`) ----
@@ -286,13 +339,10 @@ function usageRows(els, columns, isDesktop) {
   const barWidth = columns >= 40 ? 14 : 10
   const rows = []
   for (const r of readings) {
-    const f = figures(r, samples.get(windowId(r.kind, r.resetsAtMs)) ?? [], nowMs, usualPace(r.kind, r.resetsAtMs))
+    const { f, notes, ending: endText } = windowView(r)
     const dim = r.isCached
     const color = dim ? undefined : colorOf(r.percent, f)
     const filled = Math.max(0, Math.min(barWidth, Math.round((r.percent / 100) * barWidth)))
-    // The average only until there is a recent rate, so the notes fit the pane.
-    const notes = [f.recent === null ? 'avg ' + rate(f.avg) + '%' + f.w.unit : 'now ' + rate(f.recent) + '%' + f.w.unit]
-    if (f.budget !== null && r.percent < 100) notes.push('budget ' + rate(f.budget) + '%' + f.w.unit)
     const endColor = f.willFill && !dim ? 'error' : undefined
 
     const meter = Box({
@@ -311,7 +361,7 @@ function usageRows(els, columns, isDesktop) {
       color: endColor,
       dimColor: endColor === undefined,
       tabular: true,
-      children: f.willFill ? 'full in ' + span(f.hoursToFull * HOUR) : 'ends near ' + Math.min(100, Math.round(f.projected)) + '%',
+      children: endText,
     })
     if (isWide) {
       rows.push(Box({ flexDirection: 'row', columnGap: 2, children: [meter, resets, rates, ending] }))
@@ -329,6 +379,9 @@ function usageRows(els, columns, isDesktop) {
   return rows
 }
 
+// The context sections: the window summary (a stacked bar by category and its
+// legend), the detail lists behind toggles, and the exact-count footer. Each
+// is one block; the pane spaces the blocks.
 // A plan bar as the app draws its own: a rounded fill on a rounded track.
 function svgMeter(percent, fill) {
   const w = Math.max(0, Math.min(100, percent)) * 10
@@ -356,21 +409,26 @@ function svgBar(segments) {
   )
 }
 
-// The context sections: the window summary (a stacked bar by category and its
-// legend), the detail lists behind toggles, and the exact-count footer. Each
-// is one block; the pane spaces the blocks.
-function contextBlocks(els, columns, redraw, actions, isDesktop) {
-  const { Box, Text, Button } = els
-  const column = (children) => Box({ flexDirection: 'column', children })
-  if (!context) return [Text({ dimColor: true, children: 'context: waiting for the first response' })]
-
-  // Before the first response there is no measured count, and the measured
-  // window can differ from the one the breakdown (and the app) use; prefer the
-  // breakdown's window, and its local estimate until a count arrives.
+// The context figures both views show. Before the first response there is no
+// measured count, and the measured window can differ from the one the breakdown
+// (and the app) use; prefer the breakdown's window, and its local estimate until
+// a count arrives.
+function contextNow() {
   const b = context.breakdown
   const window = b?.rawMaxTokens || context.window
   const tokens = context.tokens || b?.totalTokens || 0
   const pct = window ? (tokens / window) * 100 : context.percent ?? 0
+  return { b, window, tokens, pct }
+}
+
+// The app's Context panel turns amber and red at these; the band and pane match.
+const contextColor = (pct) => (pct >= 85 ? 'error' : pct >= 65 ? 'warning' : undefined)
+
+function contextBlocks(els, columns, redraw, actions, isDesktop) {
+  const { Box, Text, Button } = els
+  const column = (children) => Box({ flexDirection: 'column', children })
+  if (!context) return [Text({ dimColor: true, children: 'context: waiting for the first response' })]
+  const { b, window, tokens, pct } = contextNow()
   const summary = [
     spread(
       Box,
@@ -378,7 +436,7 @@ function contextBlocks(els, columns, redraw, actions, isDesktop) {
       Text({
         tabular: true,
         children: [
-          Text({ weight: 'semibold', color: pct >= 85 ? 'error' : pct >= 65 ? 'warning' : undefined, children: Math.round(pct) + '%' }),
+          Text({ weight: 'semibold', color: contextColor(pct), children: Math.round(pct) + '%' }),
           Text({ dimColor: true, children: '  ' + short(tokens) + ' / ' + short(window) }),
         ],
       }),
@@ -414,7 +472,7 @@ function contextBlocks(els, columns, redraw, actions, isDesktop) {
         }),
   )
   for (const s of segments) {
-    const share = ((s.c.tokens / window) * 100).toFixed(1) + '%'
+    const share = ((s.c.tokens / b.rawMaxTokens) * 100).toFixed(1) + '%'
     summary.push(
       spread(
         Box,
@@ -502,8 +560,12 @@ function contextBlocks(els, columns, redraw, actions, isDesktop) {
     columnGap: 2,
     alignItems: 'center',
     children: [
-      Button({ key: 'exact', label: context.isExact ? 'Recount' : 'Exact count', hotkey: 'e', variant: 'secondary', onPress: actions.exact }),
-      Text({ dimColor: true, children: context.isExact ? 'counted by the API' : 'local estimate' }),
+      isCounting
+        ? Text({ dimColor: true, children: 'Counting…' })
+        : Button({ key: 'exact', label: context.isExact ? 'Recount' : 'Exact count', hotkey: 'e', variant: 'secondary', onPress: actions.exact }),
+      countFailure
+        ? Text({ color: 'error', wrap: 'truncate', children: countFailure })
+        : Text({ dimColor: true, children: isCounting ? '' : context.isExact ? 'counted by the API' : 'local estimate' }),
     ],
   })
 
@@ -513,121 +575,6 @@ function contextBlocks(els, columns, redraw, actions, isDesktop) {
   return blocks
 }
 
-// Every hour map of this account: merged, other sessions', this one's.
-function allHours() {
-  return [merged, ...others.values(), mine.h]
-}
-
-// The figures the stats view shows, recomputed at most every 30 seconds.
-let statsCache = null
-function computeStats() {
-  if (statsCache && nowMs - statsCache.at < 30_000) return statsCache.stats
-  const maps = allHours()
-  const five = readings.find((r) => r.kind === 'five_hour')
-  const week = readings.find((r) => r.kind === 'seven_day')
-  const ranges = [
-    ['This 5h', five ? five.resetsAtMs - WINDOWS.five_hour.length : nowMs - 5 * HOUR],
-    ['Today', st.localDayStart(nowMs)],
-    ['This week', week ? week.resetsAtMs - WINDOWS.seven_day.length : nowMs - 7 * st.DAY],
-    ['30 days', nowMs - 30 * st.DAY],
-  ].map(([label, from]) => ({ label, totals: st.sumRange(maps, from, nowMs, nowMs) }))
-  const days = st.dailyTotals(maps, nowMs, 30, st.localDayStart)
-  const active = days.filter((d) => st.totalTokens(d.totals) > 0)
-  const weekTotals = ranges[2].totals
-  // The window open now, so far: how far each figure moved since its first sample.
-  const current = five ? st.windowRecord(Math.round(five.resetsAtMs / HOUR), samples.get(windowId('five_hour', five.resetsAtMs)) ?? [], weeksOf()) : null
-  const stats = {
-    ranges,
-    days: days.slice(0, 7),
-    activeDay: active.length > 0 ? { tokens: active.reduce((a, d) => a + st.totalTokens(d.totals), 0) / active.length, usd: active.reduce((a, d) => a + d.totals.usd, 0) / active.length, days: active.length } : null,
-    share: st.weeklyShare(records),
-    current,
-    perPoint: st.perPoint(records),
-    perWeekPoint: week && week.percent >= 3 && st.totalTokens(weekTotals) > 0 ? { tokens: st.totalTokens(weekTotals) / week.percent, usd: weekTotals.usd / week.percent } : null,
-    averageEnd: st.averageEnd(records, nowMs),
-    models: Object.entries(weekTotals.models).sort((a, b) => b[1] - a[1]),
-  }
-  statsCache = { at: nowMs, stats }
-  return stats
-}
-
-// The weekly windows' samples of this account, for windowRecord.
-function weeksOf() {
-  const prefix = KEY_PREFIX + account + ':seven_day:'
-  const weeks = []
-  for (const [key, list] of samples) {
-    if (key.startsWith(prefix)) weeks.push({ resetsAtMs: Number(key.slice(prefix.length)) * HOUR, list })
-  }
-  return weeks
-}
-
-// The stats view: token use by range, the weekly share of a 5-hour window,
-// what one point of each limit buys, averages, models, and the last days.
-function statsBlocks(els, columns, actions) {
-  const { Box, Text, Button } = els
-  const s = computeStats()
-  const width = Math.max(30, Math.min(columns - 2, 72))
-  const line = (children, props = {}) => Text({ dimColor: true, wrap: 'truncate', tabular: true, ...props, children })
-  const rows = [spread(Box, heading(Text, 'Usage stats'), Text({ dimColor: true, children: [planName, accountName()].filter(Boolean).join(' · ') }))]
-
-  for (const { label, totals } of s.ranges) {
-    const all = st.totalTokens(totals)
-    rows.push(
-      spread(
-        Box,
-        Text({ weight: 'semibold', children: label }),
-        Text({ tabular: true, children: all > 0 ? short(all) + ' tokens  ' + usd(totals.usd) : 'nothing logged yet' }),
-      ),
-    )
-    if (all > 0) {
-      rows.push(
-        Box({
-          paddingLeft: 2,
-          children: [
-            line('in ' + short(totals.input) + ' · out ' + short(totals.output) + ' · cache read ' + short(totals.cacheRead) + ' · write ' + short(totals.cacheWrite) + ' · ' + Math.round(totals.requests) + ' calls'),
-          ],
-        }),
-      )
-    }
-  }
-
-  const facts = []
-  if (s.share) {
-    facts.push(
-      'One 5h window ≈ ' + rate(s.share.percent) + '% of the week, about ' + rate(100 / Math.max(0.1, s.share.percent)) + ' windows a week (' + s.share.windows + ' windows)',
-    )
-  } else {
-    facts.push('One 5h window ≈ ?% of the week: needs a few windows that moved ' + st.MIN_SHARE_POINTS + '+ points')
-  }
-  if (s.current && s.current.d5 > 0) facts.push('This window so far: 5h +' + Math.round(s.current.d5) + ', week +' + Math.round(s.current.dw))
-  if (s.perPoint) facts.push('1% of 5h ≈ ' + usd(s.perPoint.usd) + ' · ' + short(s.perPoint.tokens) + ' tokens (' + s.perPoint.windows + ' windows)')
-  if (s.perWeekPoint) facts.push('1% of the week ≈ ' + usd(s.perWeekPoint.usd) + ' · ' + short(s.perWeekPoint.tokens) + ' tokens (this week)')
-  if (s.averageEnd) facts.push('5h windows end near ' + Math.round(s.averageEnd.percent) + '% on average (' + s.averageEnd.windows + ' in 30 days)')
-  if (s.activeDay) facts.push('Active day ≈ ' + usd(s.activeDay.usd) + ' · ' + short(s.activeDay.tokens) + ' tokens (' + s.activeDay.days + ' days)')
-  const modelTotal = s.models.reduce((a, [, n]) => a + n, 0)
-  if (modelTotal > 0) {
-    facts.push('Models this week: ' + s.models.slice(0, 3).map(([name, n]) => name + ' ' + Math.round((100 * n) / modelTotal) + '%').join(' · '))
-  }
-  const factRows = facts.map((f) => line(f, { dimColor: false }))
-
-  const dayRows = [
-    Button({ key: 'toggle-days', label: (isDaysOpen ? '▾ ' : '▸ ') + 'Last 7 days', hotkey: 'd', plain: true, dimColor: true, onPress: actions.toggleDays }),
-  ]
-  if (isDaysOpen) {
-    for (const d of s.days) {
-      const all = st.totalTokens(d.totals)
-      dayRows.push(
-        spread(Box, line(dayLabel(d.start)), line(all > 0 ? short(all).padStart(6) + '  ' + usd(d.totals.usd).padStart(6) : '—'), { paddingLeft: 2 }),
-      )
-    }
-  }
-
-  const footer = [line('Claude Code only (this mod logs it); chat and phone use count toward the limits too.')]
-
-  const column = (children, props = {}) => Box({ flexDirection: 'column', width, ...props, children })
-  return [column(rows), column(factRows), column(dayRows), column(footer)]
-}
-
 // ---- hooks ----
 
 export function register(on) {
@@ -635,7 +582,7 @@ export function register(on) {
     const result = await next(e)
     nowMs = await $.clock.now()
     const dir = await $.env.get('CLAUDE_CONFIG_DIR')
-    if (dir) account = String(dir).split(/[\\/]/).filter(Boolean).pop() || 'main'
+    account = (dir && String(dir).split(/[\\/]/).filter(Boolean).pop()) || 'main'
     try {
       sessionId = await $.session.id()
     } catch {
@@ -651,19 +598,27 @@ export function register(on) {
     timer?.cancel?.()
     timer = $.clock.every(30_000, async () => {
       nowMs = await $.clock.now()
-      // Every five minutes: save this session's hours, and read other sessions'.
+      // Every five minutes: save this session's hours, read other sessions',
+      // and record the 5-hour windows that finished.
       if (++ticks % 10 === 0) {
         await flushTokens($, true)
         await loadOthers($)
         await harvest($)
       }
+      // The local estimate is free, and catches what no turn hook sees (/compact, /clear).
+      await takeContext($, 'summary')
       $.ui.invalidate('ui.render')
     })
     // Open the pane unless the user closed it themselves last time. In a narrow
     // terminal the open waits, and the band shows the usage rows meanwhile.
     try {
-      await $.command.register({ name: 'meter', description: 'Show or hide the usage and context pane', immediate: true })
       if (!(await $.store.get(HIDDEN_KEY))) await openPane($)
+      await $.command.register({ name: 'meter', description: 'Show or hide the usage and context pane', immediate: true })
+    } catch {
+      // The pane is optional; the band still draws.
+    }
+    try {
+      await $.command.register({ name: 'burn', aliases: ['quota'], description: 'Plan usage, burn rate, and where each window is headed, as text', immediate: true })
     } catch {
       // The pane is optional; the band still draws.
     }
@@ -681,6 +636,12 @@ export function register(on) {
       await openPane($)
     }
     return {}
+  })
+
+  // Text, so it shows wherever the session is viewed, Remote Control included, and costs no tokens.
+  on('command.run', { command: 'burn' }, async ($) => {
+    await takeReading($)
+    return { text: burnText(), isTextDisplayOnly: true }
   })
 
   on('ui.close', async ($, e, next) => {
@@ -709,7 +670,9 @@ export function register(on) {
   })
 
   // Every model request of the session, main loop and subagents alike: log what
-  // the response used. The stream passes through untouched.
+  // the response used, and (main loop) re-read the context, at most every
+  // CONTEXT_REFRESH_MS, so the dial moves during a long turn, not only at its
+  // end. The stream passes through untouched.
   on('turn.step', async function* ($, e, next) {
     const response = yield* next(e)
     try {
@@ -721,6 +684,17 @@ export function register(on) {
       }
     } catch {
       // Logging is best effort; the response already went through.
+    }
+    if (!e.agentId) {
+      try {
+        const now = await $.clock.now()
+        if (now - lastContextStepMs >= CONTEXT_REFRESH_MS) {
+          lastContextStepMs = now
+          await takeContext($, 'summary')
+        }
+      } catch {
+        // The next step or the turn's end reads it again.
+      }
     }
     return response
   })
@@ -740,14 +714,14 @@ export function register(on) {
     return next(e)
   })
 
-  on('ui.render', { component: 'Pane' }, async ($, e, next) => {
-    if (e.requestId !== PANE) return next(e)
+  // Restrict invalidation to this pane so a redraw cannot steal focus from another pane.
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     isPanePlaced = true
     const els = $.ui.resolve(e)
     const { Box, Text } = els
     const columns = e.props.bodyColumns ?? 40
     const redraw = () => $.ui.invalidate('ui.render')
-    const actions = { exact: () => takeContext($, 'full'), ...statsActions($) }
+    const actions = { exact: () => takeContext($, 'full') }
     const usage = Box({
       flexDirection: 'column',
       children: [
@@ -755,53 +729,95 @@ export function register(on) {
         ...usageRows(els, columns, e.surface !== 'terminal'),
       ],
     })
-    // The pane is the extra view: the stats always open, then the context breakdown.
+    // The pane is the extra view: plan usage, then the context breakdown.
     return Box({
       flexDirection: 'column',
       paddingX: 1,
       rowGap: 1,
-      children: [usage, ...statsBlocks(els, columns, actions), ...contextBlocks(els, columns, redraw, actions, e.surface !== 'terminal')],
+      children: [usage, ...contextBlocks(els, columns, redraw, actions, e.surface !== 'terminal')],
     })
   })
 
-  // The usage rows above the prompt, with a Stats button at the right end of
-  // the first row that opens the side pane. Drawn whether or not the pane is open.
+  // The usage rows above the prompt, with a Details button
+  // at the right end of the first row that opens the side pane. Drawn whether
+  // or not the pane is open.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
+    // The engine asks each plugin for its band separately and stacks the trees,
+    // so next(e) never carries another plugin's rows;
+    // whatever it does return stays above the usage rows.
     const theirs = await next(e)
-    // Another plugin's band (a form, say) gets the band to itself: the band is
-    // one scrolling region, so sharing it buries one under the other. The
-    // engine's own drawing comes back as { type: 'engine' }; agent-crabs' few
-    // short rows stack above the usage rows instead.
-    const isCrabs = theirs && theirs.part && theirs.part.plugin === 'agent-crabs'
-    if (theirs && theirs.type !== 'engine' && !isCrabs) return theirs
     const els = $.ui.resolve(e)
     const columns = e.props.bodyColumns ?? 80
-    const stats = els.Button({ key: 'stats', label: 'Stats', hotkey: 'u', plain: true, dimColor: true, onPress: statsActions($).showStats })
+    const details = els.Button({ key: 'details', label: 'Details', hotkey: 'u', plain: true, dimColor: true, onPress: showDetails($) })
     const rows = usageRows(els, columns, e.surface !== 'terminal')
-    rows[0] = spread(els.Box, rows[0], stats, { alignItems: 'flex-start' })
+    rows[0] = spread(els.Box, rows[0], details, { alignItems: 'flex-start' })
+    // This chat's context use under the Details button, so it reads at a glance
+    // without opening the app's side panel. Refreshed after each turn.
+    // The desktop gets a small filling ring whose hover tooltip lists what fills
+    // the window; Details above it opens the full breakdown. The terminal has no
+    // SVG, so it keeps the text.
+    if (context && rows[1]) {
+      const { pct } = contextNow()
+      const used =
+        e.surface !== 'terminal' && els.Svg
+          ? els.Svg({ source: svgDial(pct, contextTooltip()), alt: 'Context ' + Math.round(pct) + '% used', width: DIAL_PX, height: DIAL_PX, isInteractive: true })
+          : els.Text({
+              tabular: true,
+              children: [els.Text({ dimColor: true, children: 'context ' }), els.Text({ weight: 'semibold', color: contextColor(pct), children: Math.round(pct) + '%' })],
+            })
+      rows[1] = spread(els.Box, rows[1], used, { alignItems: 'center' })
+    }
     const band = els.Box({ flexDirection: 'column', paddingX: 1, children: rows })
     return theirs ? els.Box({ flexDirection: 'column', children: [theirs, band] }) : band
   })
 }
 
-// What the stats view's buttons do.
-function statsActions($) {
-  const redraw = () => $.ui.invalidate('ui.render')
-  return {
-    // Open the side pane (stats first) with fresh figures. A one-off: it leaves
-    // the pane's closed-by-the-user setting alone.
-    showStats: async () => {
-      statsCache = null
-      nowMs = await $.clock.now()
-      await loadOthers($)
-      await openPane($)
-      redraw()
-    },
-    toggleDays: () => {
-      isDaysOpen = !isDaysOpen
-      redraw()
-    },
+// The band's context dial: a ring that fills clockwise from the top, in the
+// plan bars' colours (blue, then amber and red at the app's thresholds), sized
+// to sit in a text row like the app's own context ring by the composer.
+const DIAL_PX = 14
+const DIAL_STROKE = 2.5
+
+function svgDial(pct, tooltip) {
+  const r = (DIAL_PX - DIAL_STROKE) / 2
+  const c = DIAL_PX / 2
+  const circumference = 2 * Math.PI * r
+  const filled = (Math.max(0, Math.min(100, pct)) / 100) * circumference
+  const level = contextColor(pct) ?? 'success'
+  return (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + DIAL_PX + ' ' + DIAL_PX + '" width="' + DIAL_PX + '" height="' + DIAL_PX + '">' +
+    '<title>' + escapeXml(tooltip) + '</title>' +
+    '<circle cx="' + c + '" cy="' + c + '" r="' + r + '" fill="none" stroke="' + APP.buffer + '" stroke-width="' + DIAL_STROKE + '"/>' +
+    '<circle cx="' + c + '" cy="' + c + '" r="' + r + '" fill="none" stroke="' + APP_LEVEL[level] + '" stroke-width="' + DIAL_STROKE + '"' +
+    ' stroke-dasharray="' + filled.toFixed(2) + ' ' + circumference.toFixed(2) + '" transform="rotate(-90 ' + c + ' ' + c + ')"/>' +
+    // A transparent disc so the whole dial, not just its stroke, shows the tooltip.
+    '<circle cx="' + c + '" cy="' + c + '" r="' + c + '" fill="transparent"/></svg>'
+  )
+}
+
+// The dial's hover text: the total, then the used categories largest first.
+function contextTooltip() {
+  const { b, window, tokens, pct } = contextNow()
+  const lines = ['Context ' + Math.round(pct) + '%  (' + short(tokens) + ' / ' + short(window) + ')']
+  if (b) {
+    const used = b.categories.filter((x) => x.kind === 'used' && x.tokens > 0).sort((x, y) => y.tokens - x.tokens)
+    for (const x of used) lines.push(x.name + '  ' + short(x.tokens))
+    if (b.autoCompactThreshold) lines.push('Compacts at ' + short(b.autoCompactThreshold))
+  }
+  lines.push('Details opens the full breakdown')
+  return lines.join('\n')
+}
+
+const escapeXml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+// The Details button: open the side pane with fresh figures. A one-off: it
+// leaves the pane's closed-by-the-user setting alone.
+function showDetails($) {
+  return async () => {
+    nowMs = await $.clock.now()
+    await openPane($)
+    $.ui.invalidate('ui.render')
   }
 }
 
@@ -813,8 +829,16 @@ async function openPane($) {
 
 // Read the context window; `detail` is 'summary' (local, free) or 'full' (counted by the API).
 async function takeContext($, detail) {
-  if (isRefreshing) return
-  isRefreshing = true
+  const isFull = detail === 'full'
+  if (isFull ? isCounting : isRefreshing) return
+  if (isFull) {
+    // Show "Counting…" at once; a second press while it runs does nothing.
+    isCounting = true
+    countFailure = null
+    $.ui.invalidate('ui.render')
+  } else {
+    isRefreshing = true
+  }
   try {
     const usage = await $.session.usage({ breakdown: detail, columns: 40 })
     const c = usage.context
@@ -825,11 +849,18 @@ async function takeContext($, detail) {
       breakdown: c.breakdown ?? (context ? context.breakdown : null),
       isExact: detail === 'full' && Boolean(c.breakdown),
     }
+    if (isFull && !c.breakdown) countFailure = 'Count failed: no breakdown came back'
     $.ui.invalidate('ui.render')
-  } catch {
-    // No reading this time; the pane keeps the last one.
+  } catch (err) {
+    // No reading this time; the pane keeps the last one. A count says why.
+    if (isFull) countFailure = 'Count failed: ' + (err instanceof Error ? err.message : String(err)).slice(0, 80)
   } finally {
-    isRefreshing = false
+    if (isFull) {
+      isCounting = false
+      $.ui.invalidate('ui.render')
+    } else {
+      isRefreshing = false
+    }
   }
 }
 
@@ -848,15 +879,24 @@ async function takeReading($) {
   }
 }
 
-// This account's files: by default the profile is ~/.claude.json and the rest
-// is in ~/.claude; with CLAUDE_CONFIG_DIR set, both are in that folder.
+// By default the profile is ~/.claude.json and the rest is in ~/.claude.
+// With CLAUDE_CONFIG_DIR set, both files are in that folder.
+// The home is USERPROFILE on Windows and HOME elsewhere; paths join with the
+// separator the base path already uses ('\\' for C:\..., else '/').
 async function accountPaths($) {
-  const join = (base, ...parts) => [base, ...parts].join(String(base).includes('\\') ? '\\' : '/')
   const dir = await $.env.get('CLAUDE_CONFIG_DIR')
-  if (dir) return { profile: join(dir, '.claude.json'), limits: join(dir, 'statusline-limits.json') }
+  if (dir) return { profile: joinPath(dir, '.claude.json'), limits: joinPath(dir, 'statusline-limits.json') }
   const home = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
   if (!home) return null
-  return { profile: join(home, '.claude.json'), limits: join(home, '.claude', 'statusline-limits.json') }
+  return {
+    profile: joinPath(home, '.claude.json'),
+    limits: joinPath(home, '.claude', 'statusline-limits.json'),
+  }
+}
+
+function joinPath(base, ...parts) {
+  const sep = base.includes('\\') ? '\\' : '/'
+  return [base.replace(/[\\/]+$/, ''), ...parts].join(sep)
 }
 
 // The plan from the profile's rate tier, such as default_claude_max_5x.
@@ -864,8 +904,8 @@ async function readPlan($) {
   try {
     const paths = await accountPaths($)
     if (!paths) return
-    const oauth = JSON.parse(await $.fs.read(paths.profile)).oauthAccount ?? {}
-    const tier = oauth.organizationRateLimitTier ?? ''
+    const account = JSON.parse(await $.fs.read(paths.profile)).oauthAccount ?? {}
+    const tier = account.organizationRateLimitTier ?? ''
     const max = /max_(\d+)x/.exec(tier)
     planName = max ? 'Max ' + max[1] + 'x' : tier ? 'Pro' : null
   } catch {
@@ -943,7 +983,11 @@ async function save($, r) {
   let last = list[list.length - 1]
   const top = list.reduce((m, s) => Math.max(m, s[1]), -Infinity)
   if (last && r.percent < top) {
-    if (r.percent >= top - 2) return
+    if (r.percent >= top - 2) {
+      // Near the top again: the lower figure did not last.
+      lowSince.delete(id)
+      return
+    }
     const since = Math.max(lowSince.get(id) ?? nowMs, last[0])
     lowSince.set(id, since)
     if (nowMs - since < RESTART_AFTER) return
@@ -980,12 +1024,18 @@ async function pruneSamples($) {
   }
 }
 
-// ---- token log (layout in stats.js) ----
+// ---- hour log (layout in stats.js) ----
 
 const tokKey = (sid) => st.TOK_PREFIX + account + ':' + sid
 
+// Every hour map of this account: merged, other sessions', this one's.
+function allHours() {
+  return [merged, ...others.values(), mine.h]
+}
+
 // Load this session's record (a hot reload or a resume continues it), merge
-// the hours of this account's sessions that went quiet, and read the rest.
+// the hours of this account's sessions that went quiet, read the rest, and load
+// the finished-window records.
 async function loadTokens($) {
   try {
     if (sessionId) {
@@ -994,10 +1044,10 @@ async function loadTokens($) {
     }
     await mergeQuiet($)
     await loadOthers($)
-    const saved = await $.store.get(st.WIN_PREFIX + account)
+    const saved = await $.store.get(WIN_PREFIX + account)
     records = Array.isArray(saved) ? saved : []
   } catch {
-    // The stats start empty; usage and context still draw.
+    // No history; usage and context still draw, and the forecast runs on wall-clock hours.
   }
 }
 
@@ -1029,7 +1079,8 @@ async function mergeQuiet($) {
   await $.store.delete(st.MERGE_KEY)
 }
 
-// Read the hours other sessions of this account have saved.
+// Read the hours other sessions of this account have saved, then refresh the
+// activity profile from every account's hours.
 async function loadOthers($) {
   try {
     const prefix = st.TOK_PREFIX + account + ':'
@@ -1039,7 +1090,15 @@ async function loadOthers($) {
       const rec = await $.store.get(key)
       if (rec && typeof rec === 'object' && rec.h) others.set(key, rec.h)
     }
-    statsCache = null
+    const maps = allHours()
+    for (const key of await $.store.keys()) {
+      const isSession = key.startsWith(st.TOK_PREFIX) && !key.startsWith(prefix)
+      if (!isSession && !(key.startsWith(st.MERGED_PREFIX) && key !== st.MERGED_PREFIX + account)) continue
+      const rec = await $.store.get(key)
+      const hours = isSession ? rec?.h : rec
+      if (hours && typeof hours === 'object') maps.push(hours)
+    }
+    clock = st.activeClock(st.activityProfile(maps))
   } catch {
     // Keep the last ones read.
   }
@@ -1055,23 +1114,17 @@ async function flushTokens($, force) {
     await $.store.set(tokKey(sessionId), mine)
     lastFlushMs = nowMs
     isDirty = false
-    statsCache = null
   } catch {
     // Try again at the next flush.
   }
 }
 
-// Add a record for each finished 5-hour window of this account not yet
-// recorded: how far its figure and the weekly one moved together, and the
-// tokens and dollars logged in it (only when the log covers the whole window).
+// Add a record ({ r: reset hour, p: the figure it ended at }) for each
+// finished 5-hour window of this account not yet recorded.
 async function harvest($) {
   try {
     const prefix = KEY_PREFIX + account + ':five_hour:'
     const known = new Set(records.map((r) => r.r))
-    const weeks = weeksOf()
-    const maps = allHours()
-    let logStart = Infinity
-    for (const hours of maps) for (const hour of Object.keys(hours)) logStart = Math.min(logStart, Number(hour) * HOUR)
     const added = []
     for (const [key, list] of samples) {
       if (!key.startsWith(prefix) || list.length === 0) continue
@@ -1079,21 +1132,14 @@ async function harvest($) {
       // The key is the reset rounded to the hour, so the window may run up to
       // half an hour past it.
       if (resetHour * HOUR + HOUR / 2 > nowMs || known.has(resetHour)) continue
-      const rec = st.windowRecord(resetHour, list, weeks) ?? { r: resetHour, p: list[list.length - 1][1], d5: 0, dw: 0 }
-      const opened = resetHour * HOUR - WINDOWS.five_hour.length
-      if (logStart <= opened) {
-        const t = st.sumRange(maps, opened, resetHour * HOUR, nowMs)
-        rec.tokens = Math.round(st.totalTokens(t))
-        rec.usd = Math.round(t.usd * 100) / 100
-      }
-      added.push(rec)
+      added.push({ r: resetHour, p: list[list.length - 1][1] })
     }
     if (added.length === 0) return
-    const saved = await $.store.get(st.WIN_PREFIX + account)
+    const saved = await $.store.get(WIN_PREFIX + account)
     const byReset = new Map((Array.isArray(saved) ? saved : records).map((r) => [r.r, r]))
     for (const r of added) if (!byReset.has(r.r)) byReset.set(r.r, r)
-    records = [...byReset.values()].sort((a, b) => a.r - b.r).slice(-st.KEEP_WINDOWS)
-    await $.store.set(st.WIN_PREFIX + account, records)
+    records = [...byReset.values()].sort((a, b) => a.r - b.r).slice(-KEEP_WINDOWS)
+    await $.store.set(WIN_PREFIX + account, records)
   } catch {
     // The window records are an estimate; try again next session.
   }
