@@ -105,7 +105,7 @@ test('only live chats in the same checkout count', () => {
 })
 
 function engine(on: any, beats: object[], ran: string[]) {
-  on('session.info', () => ({ value: { platform: 'windows' } }))
+  on('session.info', () => ({ value: { platform: 'windows', transcriptPath: '' } }))
   on('env.set', () => ({ value: {} }))
   on('process.run', ($: any, e: any) => {
     const argv: string[] = e.argv
@@ -144,7 +144,7 @@ test('a stash is refused while another chat works in the checkout, and runs alon
 
 test('an isolation-worktree agent runs commands without the source prefix; others keep it', async ($, on) => {
   const ran: string[] = []
-  on('session.info', () => ({ value: { platform: 'windows' } }))
+  on('session.info', () => ({ value: { platform: 'windows', transcriptPath: '' } }))
   on('env.get', () => ({ value: '' }))
   let cwd = 'C:\\Users\\x\\proj\\.claude\\worktrees\\agent-a1b2c3'
   on('session.cwd', (_$: any, _e: any) => ({ value: cwd }) as any)
