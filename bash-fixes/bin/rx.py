@@ -43,7 +43,9 @@ Options:
 HOST is a Host alias from ~/.ssh/config. rx detects each host's shell once
 and caches it (rx hosts shows it): Linux and macOS scripts run in bash,
 Windows scripts in PowerShell 7 (pwsh) when installed, else Windows
-PowerShell 5.1.
+PowerShell 5.1. A Windows host can't idle-sleep while a script runs: rx
+holds a system power request for the job's length (`powercfg /requests`
+there shows "rx remote job").
 
 Scripts stop at the first failure by default: bash runs with `set -eo
 pipefail`; PowerShell with $ErrorActionPreference = 'Stop', and in pwsh a
@@ -252,6 +254,21 @@ $text = [Text.Encoding]::UTF8.GetString($ms.ToArray())
 $dir = Join-Path ([IO.Path]::GetTempPath()) ('rx-' + [guid]::NewGuid())
 $f = Join-Path (New-Item -ItemType Directory $dir).FullName 'script.ps1'
 [IO.File]::WriteAllText($f, $text, [Text.UTF8Encoding]::new($true))
+# A system power request prevents idle sleep while the process runs. Windows releases
+# it when the process exits. Keep running the script if the request is unavailable.
+try {
+  Add-Type -Namespace Rx -Name Power -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+public struct REASON_CONTEXT { public uint Version; public uint Flags; [MarshalAs(UnmanagedType.LPWStr)] public string Reason; }
+[DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr PowerCreateRequest(ref REASON_CONTEXT c);
+[DllImport("kernel32.dll", SetLastError=true)] public static extern bool PowerSetRequest(IntPtr h, int type);
+'@
+  $rc = New-Object Rx.Power+REASON_CONTEXT
+  $rc.Version = 0  # POWER_REQUEST_CONTEXT_VERSION
+  $rc.Flags = 1    # POWER_REQUEST_CONTEXT_SIMPLE_STRING
+  $rc.Reason = 'rx remote job'
+  $null = [Rx.Power]::PowerSetRequest([Rx.Power]::PowerCreateRequest([ref]$rc), 1)  # 1 = PowerRequestSystemRequired
+} catch { }
 $global:LASTEXITCODE = 0
 $code = 0
 try {

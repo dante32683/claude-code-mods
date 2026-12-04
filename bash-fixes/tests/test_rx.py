@@ -108,6 +108,8 @@ class Build(unittest.TestCase):
         self.assertIn("Set-Location -LiteralPath 'D:\\it''s' -ErrorAction Stop", boot)
         self.assertIn("$PSNativeCommandUseErrorActionPreference = $true", boot)
         self.assertTrue(r.endswith("; exit $LASTEXITCODE"))
+        # The job-length keep-awake request comes before the script runs.
+        self.assertLess(boot.index("PowerSetRequest([Rx.Power]::PowerCreateRequest"), boot.index("& $f"))
         boot51 = base64.b64decode(rx.ps_runner("powershell", None, True).split()[-3].rstrip(";")).decode("utf-16-le")
         self.assertNotIn("ErrorActionPreference = 'Stop'", boot51)
 
