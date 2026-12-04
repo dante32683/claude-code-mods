@@ -11,7 +11,7 @@ function stubs(on: any, files: Map<string, string>, git: string | null = `C:/Use
   // Off Windows the engine resolves "C:/x" against the plugin folder: drop everything before the drive letter.
   const key = (p: string) => p.replaceAll('\\', '/').replace(/^.*?(?=[A-Za-z]:\/)/, '')
   // Pin the platform: the fixtures are Windows ones whatever the host is.
-  on('session.info', () => ({ value: { platform: 'win32' } }))
+  on('session.info', () => ({ value: { platform: 'windows' } }))
   const ok = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
   const fail = { value: { exitCode: 128, stdout: '', stderr: 'not a git repository', isStdoutTruncated: false, isStderrTruncated: false } }
   on('process.run', ($: any, e: any) => (e.argv[0] === 'cmd' ? ok('C:\\Temp\r\n') : git === null ? fail : ok(git)))

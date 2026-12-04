@@ -339,18 +339,15 @@ export function longSleepReason(command: string): string | undefined {
   )
 }
 
-// Long foreground calls delay delivery of new user messages.
-// working-rules.md: such commands go in run_in_background). Only clear signs
-// count, so a quick command is never refused: a Bash `timeout` over the limit,
-// a `timeout N` cap over it, or a runner that always takes minutes, unless the
-// segment ends in `&`. Test-suite discovery isn't one: most suites here finish
-// in seconds, and a slow one shows itself with a `timeout` cap.
+// Long foreground calls delay new user messages. Check explicit timeouts and
+// known long-running commands. Test discovery alone can finish quickly.
 export const FOREGROUND_LIMIT_S = 120
 
 const DURATION_S: Record<string, number> = { '': 1, s: 1, m: 60, h: 3600, d: 86400 }
 // coreutils timeout: options (-k 5, -s KILL, --signal=KILL, --foreground), then DURATION.
 const TIMEOUT_CAP = /^\s*(?:[A-Za-z_]\w*=\S*\s+)*timeout\s+(?:(?:-[ks]\s+\S+|-\S+)\s+)*(\d+(?:\.\d*)?)([smhd]?)\s/
 const LONG_RUNNERS: [RegExp, string][] = [
+  [new RegExp(startsCommand(String.raw`codex(?:\.exe)?`) + String.raw`\s+exec\b`), '`codex exec` can take minutes'],
   [new RegExp(startsCommand(String.raw`(?:gradlew(?:\.bat)?|gradle)`) + String.raw`.*\b(?:assemble|build|bundle|install|connected)\w*`), 'a Gradle build'],
   [new RegExp(startsCommand('cargo') + String.raw`\s+(?:build|install)\b.*(?:--release|\s-r\b)`), 'a release Cargo build'],
 ]

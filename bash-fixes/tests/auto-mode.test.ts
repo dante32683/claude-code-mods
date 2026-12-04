@@ -9,7 +9,7 @@ function setup(on: any) {
   })
   on('tool.check', () => ({ decision: 'allow' }))
   for (const ev of ['classic.UserPromptSubmit', 'classic.PostToolUse']) on(ev, () => ({ value: {} }))
-  on('session.info', () => ({ value: { platform: 'win32' } }))
+  on('session.info', () => ({ value: { platform: 'windows' } }))
   on('env.get', () => ({ value: '' }))
   on('session.cwd', () => ({ value: 'C:/x' }))
   on('process.run', () => ({ value: { stdout: 'C:/tmp\n', stderr: '', exitCode: 1 } }))
